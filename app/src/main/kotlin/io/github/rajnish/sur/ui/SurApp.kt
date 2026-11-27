@@ -1,6 +1,5 @@
 package io.github.rajnish.sur.ui
 
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -108,7 +107,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -465,13 +463,7 @@ private fun LibraryTab(
             } else {
                 item {
                     val context = LocalContext.current
-                    val heroBitmap = remember(context) {
-                        runCatching {
-                            context.assets.open("images/sur_hero_bg.webp").use { stream ->
-                                BitmapFactory.decodeStream(stream)?.asImageBitmap()
-                            }
-                        }.getOrNull()
-                    }
+                    val heroBitmap = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
                     Surface(
                         shape = RoundedCornerShape(if (heroBitmap != null) 24.dp else 22.dp),
                         color = if (heroBitmap != null) Color(0xFF12121B) else Color(0xFF151520),
@@ -1371,11 +1363,14 @@ private fun NowPlayingScreen(
                             .background(Color(0xFF191926)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (!track.artworkUri.isNullOrBlank()) {
-                            AsyncImage(
-                                model = track.artworkUri,
-                                contentDescription = track.title,
+                        val context = LocalContext.current
+                        val fallbackHero = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
+                        if (fallbackHero != null) {
+                            Image(
+                                bitmap = fallbackHero,
+                                contentDescription = null,
                                 contentScale = ContentScale.Crop,
+                                alignment = Alignment.TopCenter,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {
@@ -1384,6 +1379,14 @@ private fun NowPlayingScreen(
                                 contentDescription = null,
                                 tint = accent.copy(alpha = 0.7f),
                                 modifier = Modifier.size(88.dp),
+                            )
+                        }
+                        if (!track.artworkUri.isNullOrBlank()) {
+                            AsyncImage(
+                                model = track.artworkUri,
+                                contentDescription = track.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
                         if (state.isLoadingTrack) {
@@ -1797,6 +1800,8 @@ private fun ArtworkThumbnail(
     size: androidx.compose.ui.unit.Dp,
     accent: Color,
 ) {
+    val context = LocalContext.current
+    val fallbackHero = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
     Box(
         modifier = Modifier
             .size(size)
@@ -1804,11 +1809,12 @@ private fun ArtworkThumbnail(
             .background(Color(0xFF1F1E2D)),
         contentAlignment = Alignment.Center,
     ) {
-        if (!uri.isNullOrBlank()) {
-            AsyncImage(
-                model = uri,
+        if (fallbackHero != null) {
+            Image(
+                bitmap = fallbackHero,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                alignment = Alignment.TopCenter,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -1817,6 +1823,14 @@ private fun ArtworkThumbnail(
                 contentDescription = null,
                 tint = accent.copy(alpha = 0.8f),
                 modifier = Modifier.size(size * 0.5f),
+            )
+        }
+        if (!uri.isNullOrBlank()) {
+            AsyncImage(
+                model = uri,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }

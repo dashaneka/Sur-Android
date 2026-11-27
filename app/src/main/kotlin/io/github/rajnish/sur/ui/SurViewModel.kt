@@ -368,20 +368,20 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun extractPaletteFor(artworkUri: String?) {
         paletteJob?.cancel()
-        if (artworkUri.isNullOrBlank()) {
-            _uiState.update { it.copy(accentColor = SurDefaultAccent, tintColor = SurDefaultTint) }
-            return
-        }
         paletteJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val loader = ImageLoader(appContext)
-                val req = ImageRequest.Builder(appContext)
-                    .data(artworkUri)
-                    .size(160)
-                    .allowHardware(false)
-                    .build()
-                val res = loader.execute(req)
-                val bmp: Bitmap? = (res as? SuccessResult)?.drawable?.let { (it as? BitmapDrawable)?.bitmap }
+                val bmp: Bitmap? = if (!artworkUri.isNullOrBlank()) {
+                    val loader = ImageLoader(appContext)
+                    val req = ImageRequest.Builder(appContext)
+                        .data(artworkUri)
+                        .size(160)
+                        .allowHardware(false)
+                        .build()
+                    val res = loader.execute(req)
+                    (res as? SuccessResult)?.drawable?.let { (it as? BitmapDrawable)?.bitmap }
+                } else {
+                    null
+                } ?: SurLocalArtwork.heroBitmap(appContext)
                 if (bmp != null) {
                     val palette = Palette.from(bmp).generate()
                     val rawAccent = palette.getVibrantColor(

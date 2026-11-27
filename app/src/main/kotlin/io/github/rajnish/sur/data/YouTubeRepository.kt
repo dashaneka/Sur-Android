@@ -12,7 +12,14 @@ import io.github.rajnish.sur.model.ResolvedAudio
 import io.github.rajnish.sur.model.SurFormatters
 import io.github.rajnish.sur.model.SurSearchResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher as OkDispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request as OkRequest
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -29,18 +36,45 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class YouTubeRepository {
     companion object {
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"
 
+        private const val CHUNK_SIZE_BYTES = 512 * 1024 // 512 KB avoids googlevideo single-stream throttling
+        private const val PARALLEL_CHUNKS = 4
+        private const val STREAM_CACHE_TTL_MS = 30 * 60_000L
+        private val CONTENT_RANGE_TOTAL = Regex("""bytes\s+\d+-\d+/(\d+)""")
+
+        private data class CachedExtraction(
+            val streams: List<AudioStream>,
+            val title: String,
+            val artist: String,
+            val durationMs: Long,
+            val thumbnailUrl: String?,
+            val related: List<SurSearchResult>,
+            val fetchedAtMs: Long,
+        )
+
+        private class ExpiredStreamException(code: Int) : IOException("Stream expired (HTTP $code)")
+
+        private val streamCache = ConcurrentHashMap<String, CachedExtraction>()
+
         @Volatile
         private var initialized = false
 
         val sharedHttpClient: OkHttpClient by lazy {
+            val dispatcher = OkDispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            }
             OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .followRedirects(true)
@@ -136,14 +170,66 @@ class YouTubeRepository {
             }
     }
 
-    suspend fun resolveBestAudio(pageUrl: String, preferM4a: Boolean = false): ResolvedAudio =
+    suspend fun resolveBestAudio(
+        pageUrl: String,
+        preferM4a: Boolean = false,
+        bypassCache: Boolean = false,
+    ): ResolvedAudio =
         withContext(Dispatchers.IO) {
             ensureInit()
-            val extractor = ServiceList.YouTube.getStreamExtractor(pageUrl)
-            extractor.fetchPage()
+            val now = System.currentTimeMillis()
+            val cached = if (!bypassCache) {
+                streamCache[pageUrl]?.takeIf { now - it.fetchedAtMs < STREAM_CACHE_TTL_MS }
+            } else {
+                null
+            }
 
-            val candidates = extractor.audioStreams.filter { !it.content.isNullOrBlank() }
-            val best = pickBestAudioStream(candidates, preferM4a)
+            val extraction = cached ?: run {
+                val extractor = ServiceList.YouTube.getStreamExtractor(pageUrl)
+                extractor.fetchPage()
+
+                val candidates = extractor.audioStreams.filter { !it.content.isNullOrBlank() }
+                if (candidates.isEmpty()) {
+                    throw IOException("No playable audio stream found for this track")
+                }
+
+                val thumb = extractor.thumbnails.maxByOrNull { it.width }?.url
+                val durMs = if (extractor.length > 0L) extractor.length * 1000L else 0L
+
+                val related = try {
+                    extractor.relatedItems?.items
+                        ?.filterIsInstance<StreamInfoItem>()
+                        ?.filter { it.duration in 30..1200 && it.url != pageUrl }
+                        ?.take(10)
+                        ?.map { item ->
+                            SurSearchResult(
+                                title = item.name.ifBlank { "Untitled" },
+                                artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
+                                durationSecs = item.duration,
+                                pageUrl = item.url,
+                                thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
+                            )
+                        }
+                        ?: emptyList()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+
+                CachedExtraction(
+                    streams = candidates,
+                    title = extractor.name.ifBlank { "Online Track" },
+                    artist = extractor.uploaderName.ifBlank { "YouTube" },
+                    durationMs = durMs,
+                    thumbnailUrl = thumb,
+                    related = related,
+                    fetchedAtMs = System.currentTimeMillis(),
+                ).also {
+                    if (streamCache.size > 48) streamCache.clear()
+                    streamCache[pageUrl] = it
+                }
+            }
+
+            val best = pickBestAudioStream(extraction.streams, preferM4a)
                 ?: throw IOException("No playable audio stream found for this track")
 
             val fmt = best.format
@@ -155,38 +241,16 @@ class YouTubeRepository {
                 else -> Triple("m4a", fmt?.mimeType ?: "audio/mp4", (fmt?.suffix ?: "AUDIO").uppercase())
             }
 
-            val thumb = extractor.thumbnails.maxByOrNull { it.width }?.url
-            val durMs = if (extractor.length > 0L) extractor.length * 1000L else 0L
-
-            val related = try {
-                extractor.relatedItems?.items
-                    ?.filterIsInstance<StreamInfoItem>()
-                    ?.filter { it.duration in 30..1200 && it.url != pageUrl }
-                    ?.take(10)
-                    ?.map { item ->
-                        SurSearchResult(
-                            title = item.name.ifBlank { "Untitled" },
-                            artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
-                            durationSecs = item.duration,
-                            pageUrl = item.url,
-                            thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
-                        )
-                    }
-                    ?: emptyList()
-            } catch (_: Exception) {
-                emptyList()
-            }
-
             ResolvedAudio(
                 streamUrl = best.content,
-                title = extractor.name.ifBlank { "Online Track" },
-                artist = extractor.uploaderName.ifBlank { "YouTube" },
-                durationMs = durMs,
-                thumbnailUrl = thumb,
+                title = extraction.title,
+                artist = extraction.artist,
+                durationMs = extraction.durationMs,
+                thumbnailUrl = extraction.thumbnailUrl,
                 codecBadge = badge,
                 mimeType = mime,
                 fileExt = ext,
-                related = related,
+                related = extraction.related,
             )
         }
 
@@ -238,6 +302,154 @@ class YouTubeRepository {
         }
     }
 
+    /**
+     * Downloads an audio-only stream at full speed using parallel 512 KB HTTP Range chunks.
+     * YouTube's googlevideo.com throttles single un-ranged GET requests to ~50-120 KB/s,
+     * whereas 512 KB Range chunks run at full line speed (~5-20 MB/s).
+     */
+    private suspend fun downloadAudioBytesChunked(
+        streamUrl: String,
+        onProgress: (Float) -> Unit,
+    ): ByteArray = coroutineScope {
+        val firstEnd = CHUNK_SIZE_BYTES - 1L
+        val probeReq = OkRequest.Builder()
+            .url(streamUrl)
+            .header("User-Agent", USER_AGENT)
+            .header("Range", "bytes=0-$firstEnd")
+            .build()
+
+        var totalSize = -1L
+        var isPartial = false
+        var firstChunk: ByteArray
+
+        sharedHttpClient.newCall(probeReq).execute().use { resp ->
+            if (resp.code == 403 || resp.code == 410) {
+                throw ExpiredStreamException(resp.code)
+            }
+            if (!resp.isSuccessful) {
+                throw IOException("Download failed (HTTP ${resp.code})")
+            }
+            val body = resp.body ?: throw IOException("Empty audio response")
+            if (resp.code == 206) {
+                isPartial = true
+                val cr = resp.header("Content-Range").orEmpty()
+                totalSize = CONTENT_RANGE_TOTAL.find(cr)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+                firstChunk = body.bytes()
+            } else {
+                // Server ignored Range and sent full 200 OK body; stream it once without re-requesting.
+                val total = body.contentLength()
+                val buffer = ByteArray(32 * 1024)
+                val baos = ByteArrayOutputStream(if (total > 0 && total < 64_000_000) total.toInt() else 4_000_000)
+                var downloaded = 0L
+                var lastReported = 0.04f
+                body.byteStream().use { input ->
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        baos.write(buffer, 0, n)
+                        downloaded += n
+                        if (total > 0L) {
+                            val frac = (0.05f + 0.85f * (downloaded.toFloat() / total.toFloat())).coerceIn(0.05f, 0.90f)
+                            if (frac - lastReported >= 0.03f) {
+                                lastReported = frac
+                                onProgress(frac)
+                            }
+                        }
+                    }
+                }
+                return@coroutineScope baos.toByteArray()
+            }
+        }
+
+        if (!isPartial || totalSize <= 0L) {
+            return@coroutineScope firstChunk
+        }
+        if (firstChunk.size.toLong() >= totalSize) {
+            onProgress(0.90f)
+            return@coroutineScope firstChunk
+        }
+        if (totalSize > 96_000_000L) {
+            throw IOException("Audio file too large (${totalSize / (1024 * 1024)} MB)")
+        }
+
+        val out = ByteArray(totalSize.toInt())
+        System.arraycopy(firstChunk, 0, out, 0, firstChunk.size)
+        val downloaded = AtomicLong(firstChunk.size.toLong())
+        val progressLock = Any()
+        var lastReported = (0.05f + 0.85f * (firstChunk.size.toFloat() / totalSize.toFloat())).coerceIn(0.05f, 0.90f)
+        onProgress(lastReported)
+
+        val ranges = ArrayList<Pair<Long, Long>>()
+        var offset = firstChunk.size.toLong()
+        while (offset < totalSize) {
+            val end = minOf(offset + CHUNK_SIZE_BYTES - 1L, totalSize - 1L)
+            ranges.add(offset to end)
+            offset = end + 1L
+        }
+
+        val sem = Semaphore(PARALLEL_CHUNKS)
+        ranges.map { (start, end) ->
+            async(Dispatchers.IO) {
+                sem.withPermit {
+                    var attempt = 0
+                    var lastErr: Exception? = null
+                    while (attempt < 3) {
+                        attempt++
+                        try {
+                            val chunkReq = OkRequest.Builder()
+                                .url(streamUrl)
+                                .header("User-Agent", USER_AGENT)
+                                .header("Range", "bytes=$start-$end")
+                                .build()
+                            sharedHttpClient.newCall(chunkReq).execute().use { resp ->
+                                if (resp.code == 403 || resp.code == 410) {
+                                    throw ExpiredStreamException(resp.code)
+                                }
+                                if (!resp.isSuccessful) {
+                                    throw IOException("Chunk failed (HTTP ${resp.code})")
+                                }
+                                val body = resp.body ?: throw IOException("Empty chunk")
+                                val expected = (end - start + 1L).toInt()
+                                var pos = 0
+                                val buf = ByteArray(32 * 1024)
+                                body.byteStream().use { input ->
+                                    while (pos < expected) {
+                                        val n = input.read(buf, 0, minOf(buf.size, expected - pos))
+                                        if (n < 0) break
+                                        System.arraycopy(buf, 0, out, start.toInt() + pos, n)
+                                        pos += n
+                                        val curTotal = downloaded.addAndGet(n.toLong())
+                                        val frac = (0.05f + 0.85f * (curTotal.toFloat() / totalSize.toFloat())).coerceIn(0.05f, 0.90f)
+                                        synchronized(progressLock) {
+                                            if (frac - lastReported >= 0.03f) {
+                                                lastReported = frac
+                                                onProgress(frac)
+                                            }
+                                        }
+                                    }
+                                }
+                                if (pos < expected) {
+                                    downloaded.addAndGet(-pos.toLong())
+                                    throw IOException("Truncated chunk ($pos/$expected)")
+                                }
+                            }
+                            lastErr = null
+                            break
+                        } catch (e: ExpiredStreamException) {
+                            throw e
+                        } catch (e: Exception) {
+                            lastErr = e
+                        }
+                    }
+                    if (lastErr != null) throw lastErr!!
+                }
+            }
+        }.awaitAll()
+
+        onProgress(0.90f)
+        out
+    }
+
     suspend fun downloadBestAudio(
         context: Context,
         pageUrl: String,
@@ -245,51 +457,33 @@ class YouTubeRepository {
         onProgress: (Float) -> Unit = {},
     ): Pair<Uri, String> = withContext(Dispatchers.IO) {
         onProgress(0.02f)
-        // Prefer M4A so we can embed native cover art + title/artist tags universally across Android
-        val resolved = resolveBestAudio(pageUrl, preferM4a = true)
+        // Audio-only stream (never downloads video); prefer M4A so we can embed native cover art + tags
+        var resolved = resolveBestAudio(pageUrl, preferM4a = true)
         val actualExt = if (resolved.mimeType == "audio/webm") "webm" else resolved.fileExt
         val baseName = SurFormatters.sanitizeFileName(
             resolved.title.ifBlank { titleHint ?: "Sur_Track" },
         )
         val displayName = "$baseName.$actualExt"
 
-        val req = OkRequest.Builder()
-            .url(resolved.streamUrl)
-            .header("User-Agent", USER_AGENT)
-            .build()
-
-        val rawAudioBytes = sharedHttpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Download failed (HTTP ${resp.code})")
+        val (rawAudioBytes, coverJpeg) = coroutineScope {
+            val coverDeferred = if (actualExt == "m4a") {
+                async(Dispatchers.IO) { fetchSquareCoverJpeg(resolved.thumbnailUrl) }
+            } else {
+                null
             }
-            val body = resp.body ?: throw IOException("Empty audio response")
-            val total = body.contentLength()
-            val buffer = ByteArray(32 * 1024)
-            val baos = ByteArrayOutputStream(if (total > 0 && total < 64_000_000) total.toInt() else 4_000_000)
-            var downloaded = 0L
-            var lastReported = 0.02f
-            body.byteStream().use { input ->
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    baos.write(buffer, 0, n)
-                    downloaded += n
-                    if (total > 0L) {
-                        val frac = (0.05f + 0.85f * (downloaded.toFloat() / total.toFloat())).coerceIn(0.05f, 0.90f)
-                        if (frac - lastReported >= 0.03f) {
-                            lastReported = frac
-                            onProgress(frac)
-                        }
-                    }
-                }
+            val audioBytes = try {
+                downloadAudioBytesChunked(resolved.streamUrl, onProgress)
+            } catch (_: ExpiredStreamException) {
+                streamCache.remove(pageUrl)
+                resolved = resolveBestAudio(pageUrl, preferM4a = true, bypassCache = true)
+                downloadAudioBytesChunked(resolved.streamUrl, onProgress)
             }
-            baos.toByteArray()
+            audioBytes to coverDeferred?.await()
         }
 
         // Embed cover art + title + artist metadata into M4A container
         val finalBytes = if (actualExt == "m4a") {
             onProgress(0.92f)
-            val coverJpeg = fetchSquareCoverJpeg(resolved.thumbnailUrl)
             try {
                 Mp4Tagger.embedMetadata(
                     mp4Bytes = rawAudioBytes,

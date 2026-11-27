@@ -98,10 +98,12 @@ class SurWidgetProvider : AppWidgetProvider() {
                 manager.updateAppWidget(id, views)
             }
 
-            val artUri = track?.artworkUri
-            if (!artUri.isNullOrBlank()) {
+            if (track != null) {
+                val artUri = track.artworkUri
                 widgetScope.launch {
-                    val rawBmp = loadWidgetBitmap(context, artUri) ?: return@launch
+                    val rawBmp = (if (!artUri.isNullOrBlank()) loadWidgetBitmap(context, artUri) else null)
+                        ?: io.github.rajnish.sur.ui.SurLocalArtwork.heroBitmap(context)
+                        ?: return@launch
                     val cardBmp = centerCropRounded(rawBmp, 420, 420, 44f)
                     val thumbBmp = centerCropRounded(rawBmp, 180, 180, 32f)
                     for (id in widgetIds) {
