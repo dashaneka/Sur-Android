@@ -7,6 +7,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.session.MediaController
@@ -383,16 +384,18 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                 val bmp: Bitmap? = (res as? SuccessResult)?.drawable?.let { (it as? BitmapDrawable)?.bitmap }
                 if (bmp != null) {
                     val palette = Palette.from(bmp).generate()
-                    val accentInt = palette.getVibrantColor(
+                    val rawAccent = palette.getVibrantColor(
                         palette.getLightVibrantColor(
                             palette.getDominantColor(0xFF927BFF.toInt()),
                         ),
                     )
-                    val tintInt = palette.getDarkVibrantColor(
+                    val rawTint = palette.getDarkVibrantColor(
                         palette.getDarkMutedColor(
                             palette.getDominantColor(0xFF2B205C.toInt()),
                         ),
                     )
+                    val accentInt = brightenForDarkUi(rawAccent)
+                    val tintInt = darkenForBackdrop(rawTint)
                     withContext(Dispatchers.Main) {
                         _uiState.update {
                             it.copy(
@@ -408,6 +411,22 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(accentColor = SurDefaultAccent, tintColor = SurDefaultTint) }
             }
         }
+    }
+
+    private fun brightenForDarkUi(colorInt: Int): Int {
+        val hsl = FloatArray(3)
+        ColorUtils.colorToHSL(colorInt, hsl)
+        hsl[1] = hsl[1].coerceIn(0.45f, 0.90f)
+        hsl[2] = hsl[2].coerceIn(0.62f, 0.78f)
+        return ColorUtils.HSLToColor(hsl)
+    }
+
+    private fun darkenForBackdrop(colorInt: Int): Int {
+        val hsl = FloatArray(3)
+        ColorUtils.colorToHSL(colorInt, hsl)
+        hsl[1] = hsl[1].coerceIn(0.30f, 0.75f)
+        hsl[2] = hsl[2].coerceIn(0.18f, 0.30f)
+        return ColorUtils.HSLToColor(hsl)
     }
 
     private fun postMessage(msg: String) {

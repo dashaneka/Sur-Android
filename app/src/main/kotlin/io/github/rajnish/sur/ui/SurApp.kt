@@ -177,6 +177,7 @@ fun SurApp(
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0A0A0F))) {
         Scaffold(
             containerColor = Color.Transparent,
+            contentColor = Color(0xFFF3F2F8),
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 Column(modifier = Modifier.background(Color(0xFF0E0E15))) {
@@ -320,6 +321,7 @@ fun SurApp(
                 onDismissRequest = { showQueueSheet = false },
                 sheetState = sheetState,
                 containerColor = Color(0xFF14141E),
+                contentColor = Color(0xFFF3F2F8),
             ) {
                 QueueSheetContent(
                     queue = state.queue,
@@ -341,6 +343,7 @@ fun SurApp(
                 onDismissRequest = { showSleepSheet = false },
                 sheetState = sheetState,
                 containerColor = Color(0xFF14141E),
+                contentColor = Color(0xFFF3F2F8),
             ) {
                 SleepTimerSheetContent(
                     sleepTimer = state.sleepTimer,
@@ -459,6 +462,7 @@ private fun LibraryTab(
                     Surface(
                         shape = RoundedCornerShape(22.dp),
                         color = Color(0xFF151520),
+                        contentColor = Color(0xFFF3F2F8),
                         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                     ) {
                         Column(
@@ -484,6 +488,7 @@ private fun LibraryTab(
                                 text = "Listen Without Clutter",
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold,
+                                color = Color.White,
                                 textAlign = TextAlign.Center,
                             )
                             Text(
@@ -493,19 +498,31 @@ private fun LibraryTab(
                                 textAlign = TextAlign.Center,
                             )
                             Spacer(Modifier.height(4.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
                                 Button(
                                     onClick = onOpenSearch,
-                                    colors = ButtonDefaults.buttonColors(containerColor = accent),
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = accent,
+                                        contentColor = Color(0xFF0A0A0F),
+                                    ),
                                 ) {
                                     Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Search Online")
+                                    Text("Search Online", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
-                                FilledTonalButton(onClick = onPickFiles) {
+                                FilledTonalButton(
+                                    onClick = onPickFiles,
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                ) {
                                     Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Open Files")
+                                    Text("Open Files", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -518,6 +535,7 @@ private fun LibraryTab(
                             text = "Recent",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
                             modifier = Modifier.padding(top = 8.dp),
                         )
                     }
@@ -629,6 +647,7 @@ private fun SearchTab(
             text = "Search Online",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
+            color = Color.White,
         )
 
         OutlinedTextField(
@@ -637,14 +656,20 @@ private fun SearchTab(
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
             shape = RoundedCornerShape(16.dp),
-            placeholder = { Text("Search YouTube or paste a link…") },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            placeholder = {
+                Text(
+                    "Search YouTube or paste URL…",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = Color.White.copy(alpha = 0.78f)) },
             trailingIcon = {
                 if (state.isSearching) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = accent)
                 } else if (state.searchQuery.isNotEmpty()) {
                     IconButton(onClick = { onQueryChange("") }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Clear")
+                        Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = Color.White.copy(alpha = 0.78f))
                     }
                 }
             },
@@ -654,6 +679,9 @@ private fun SearchTab(
                 onSearch()
             }),
             colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                cursorColor = accent,
                 focusedContainerColor = Color(0xFF151520),
                 unfocusedContainerColor = Color(0xFF151520),
                 focusedBorderColor = accent,
@@ -737,6 +765,7 @@ private fun HistoryTab(
                 text = "History",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
+                color = Color.White,
                 modifier = Modifier.weight(1f),
             )
             if (mode == 0 && state.historyItems.isNotEmpty()) {
@@ -805,6 +834,7 @@ private fun TrackRow(
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = if (isActive) accent.copy(alpha = 0.16f) else Color(0xFF14141E),
+        contentColor = Color(0xFFF3F2F8),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
@@ -865,6 +895,7 @@ private fun HistoryRow(
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = Color(0xFF14141E),
+        contentColor = Color(0xFFF3F2F8),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
@@ -877,7 +908,13 @@ private fun HistoryRow(
         ) {
             ArtworkThumbnail(uri = item.artworkUri, size = 44.dp, accent = accent)
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = item.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                Text(
+                    text = item.title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                )
                 val sub = when {
                     isSavedOffline -> if (item.artist.isNotBlank()) "${item.artist} · Offline" else "Saved Offline"
                     item.isOnline -> if (item.artist.isNotBlank()) "${item.artist} · Online" else "Online Stream"
@@ -920,6 +957,7 @@ private fun SearchResultRow(
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = Color(0xFF14141E),
+        contentColor = Color(0xFFF3F2F8),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
@@ -932,7 +970,13 @@ private fun SearchResultRow(
         ) {
             ArtworkThumbnail(uri = result.thumbnailUrl, size = 48.dp, accent = accent)
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = result.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                Text(
+                    text = result.title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                )
                 val dur = SurFormatters.formatSeconds(result.durationSecs)
                 val meta = buildString {
                     append(result.artist)
@@ -1003,7 +1047,8 @@ private fun MiniPlayerBar(
     val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = tint.copy(alpha = 0.42f),
+        color = tint.copy(alpha = 0.55f),
+        contentColor = Color(0xFFF3F2F8),
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 6.dp)
@@ -1018,7 +1063,14 @@ private fun MiniPlayerBar(
             ) {
                 ArtworkThumbnail(uri = track.artworkUri, size = 42.dp, accent = accent)
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(text = track.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(
+                        text = track.title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        color = Color.White,
+                    )
                     if (track.subtitle.isNotBlank()) {
                         Text(
                             text = track.subtitle,
@@ -1578,23 +1630,25 @@ private fun SleepTimerSheetContent(
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = Color(0xFF1B1B28),
+                contentColor = Color.White,
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .clickable { onSelectMinutes(mins) },
             ) {
-                Text(label, modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp), fontWeight = FontWeight.Medium)
+                Text(label, modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp), fontWeight = FontWeight.Medium, color = Color.White)
             }
         }
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = Color(0xFF1B1B28),
+            contentColor = Color.White,
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onSelectEndOfTrack),
         ) {
-            Text("End of current track", modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp), fontWeight = FontWeight.Medium)
+            Text("End of current track", modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp), fontWeight = FontWeight.Medium, color = Color.White)
         }
         Spacer(Modifier.height(16.dp))
     }

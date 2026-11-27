@@ -1,9 +1,14 @@
 package io.github.rajnish.sur.ui.theme
 
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+
+val SurTextPrimary = Color(0xFFF3F2F8)
+val SurTextSecondary = Color(0xFFA7A4BA)
 
 private val SurDarkColorScheme = darkColorScheme(
     primary = Color(0xFF927BFF),
@@ -13,18 +18,19 @@ private val SurDarkColorScheme = darkColorScheme(
     secondary = Color(0xFFFFB84D),
     onSecondary = Color(0xFF1F1400),
     background = Color(0xFF0A0A0F),
-    onBackground = Color(0xFFF3F2F8),
+    onBackground = SurTextPrimary,
     surface = Color(0xFF12121A),
-    onSurface = Color(0xFFF3F2F8),
+    onSurface = SurTextPrimary,
     surfaceVariant = Color(0xFF1C1C28),
-    onSurfaceVariant = Color(0xFFA7A4BA),
+    onSurfaceVariant = SurTextSecondary,
     outline = Color(0xFF2D2C3D),
 )
 
 @Composable
 fun SurTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = SurDarkColorScheme,
-        content = content,
-    )
+    MaterialTheme(colorScheme = SurDarkColorScheme) {
+        CompositionLocalProvider(LocalContentColor provides SurTextPrimary) {
+            content()
+        }
+    }
 }
