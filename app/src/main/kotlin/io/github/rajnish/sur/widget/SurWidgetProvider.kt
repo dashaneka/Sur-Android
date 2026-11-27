@@ -223,7 +223,7 @@ class SurWidgetProvider : AppWidgetProvider() {
 
         private suspend fun loadWidgetBitmap(context: Context, uri: String): Bitmap? {
             return try {
-                val loader = ImageLoader(context)
+                val loader = io.github.rajnish.sur.ui.SurLocalArtwork.imageLoader(context)
                 val req = ImageRequest.Builder(context)
                     .data(uri)
                     .size(480)

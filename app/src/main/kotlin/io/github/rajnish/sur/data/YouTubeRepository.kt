@@ -441,7 +441,7 @@ class YouTubeRepository {
                             lastErr = e
                         }
                     }
-                    if (lastErr != null) throw lastErr!!
+                    if (lastErr != null) throw lastErr
                 }
             }
         }.awaitAll()
@@ -481,7 +481,9 @@ class YouTubeRepository {
             audioBytes to coverDeferred?.await()
         }
 
-        // Embed cover art + title + artist metadata into M4A container
+        // Embed cover art + title + artist metadata into M4A container.
+        // Use track title as album so Android MediaStore never collides cover art across tracks.
+        val uniqueAlbum = resolved.title.ifBlank { "Sur" }
         val finalBytes = if (actualExt == "m4a") {
             onProgress(0.92f)
             try {
@@ -489,7 +491,7 @@ class YouTubeRepository {
                     mp4Bytes = rawAudioBytes,
                     title = resolved.title,
                     artist = resolved.artist,
-                    album = "Sur",
+                    album = uniqueAlbum,
                     coverJpeg = coverJpeg,
                 )
             } catch (_: Exception) {
@@ -506,7 +508,7 @@ class YouTubeRepository {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
                 put(MediaStore.Audio.Media.TITLE, resolved.title)
                 put(MediaStore.Audio.Media.ARTIST, resolved.artist)
-                put(MediaStore.Audio.Media.ALBUM, "Sur")
+                put(MediaStore.Audio.Media.ALBUM, uniqueAlbum)
                 put(MediaStore.Audio.Media.MIME_TYPE, resolved.mimeType)
                 put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/Sur")
                 put(MediaStore.Audio.Media.IS_MUSIC, 1)

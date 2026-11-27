@@ -671,8 +671,17 @@ class SurPlaybackService : MediaSessionService() {
             .setArtist(track.artist)
             .setAlbumTitle(track.album)
             .apply {
-                if (!track.artworkUri.isNullOrBlank()) {
-                    setArtworkUri(Uri.parse(track.artworkUri))
+                val art = track.artworkUri
+                if (!art.isNullOrBlank()) {
+                    if (art.startsWith("${io.github.rajnish.sur.ui.SurLocalArtwork.EMBEDDED_ART_SCHEME}://")) {
+                        val embedded = io.github.rajnish.sur.ui.SurLocalArtwork
+                            .extractEmbeddedPictureFromArtUri(this@SurPlaybackService, art)
+                        if (embedded != null) {
+                            setArtworkData(embedded, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                        }
+                    } else {
+                        setArtworkUri(Uri.parse(art))
+                    }
                 }
             }
             .build()

@@ -371,7 +371,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
         paletteJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val bmp: Bitmap? = if (!artworkUri.isNullOrBlank()) {
-                    val loader = ImageLoader(appContext)
+                    val loader = SurLocalArtwork.imageLoader(appContext)
                     val req = ImageRequest.Builder(appContext)
                         .data(artworkUri)
                         .size(160)

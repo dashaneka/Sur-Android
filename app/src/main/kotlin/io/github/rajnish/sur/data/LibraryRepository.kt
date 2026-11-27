@@ -9,6 +9,7 @@ import android.provider.OpenableColumns
 import io.github.rajnish.sur.model.SurFormatters
 import io.github.rajnish.sur.model.SurHistoryItem
 import io.github.rajnish.sur.model.SurTrack
+import io.github.rajnish.sur.ui.SurLocalArtwork
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -76,8 +77,19 @@ class LibraryRepository(private val context: Context) {
         }
     }
 
+    private fun loadSavedUriToPageUrlSync(): Map<String, String> {
+        return try {
+            if (!savedMapFile.exists()) return emptyMap()
+            val raw = json.decodeFromString<Map<String, String>>(savedMapFile.readText())
+            raw.entries.associate { (pageUrl, localUri) -> localUri to pageUrl }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
     private fun queryMediaStoreAudio(onlySurDownloads: Boolean): List<SurTrack> {
         val result = mutableListOf<SurTrack>()
+        val uriToPageUrl = loadSavedUriToPageUrlSync()
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
@@ -128,11 +140,9 @@ class LibraryRepository(private val context: Context) {
                 val titleIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                 val artistIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                 val albumIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-                val albumIdIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
                 val durIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                 val relIdx = cursor.getColumnIndexOrThrow(pathCol)
 
-                val albumArtBase = Uri.parse("content://media/external/audio/albumart")
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idIdx)
                     val displayName = cursor.getString(nameIdx) ?: ""
@@ -146,17 +156,15 @@ class LibraryRepository(private val context: Context) {
                     val artist = if (rawArtist.equals("<unknown>", true)) "" else rawArtist
                     val rawAlbum = cursor.getString(albumIdx)?.trim().orEmpty()
                     val album = if (rawAlbum.equals("<unknown>", true)) "" else rawAlbum
-                    val albumId = cursor.getLong(albumIdIdx)
                     val duration = cursor.getLong(durIdx).coerceAtLeast(0L)
                     val relPath = cursor.getString(relIdx) ?: ""
 
                     val contentUri = ContentUris.withAppendedId(collection, id)
-                    val artUri = if (albumId > 0L) {
-                        ContentUris.withAppendedId(albumArtBase, albumId).toString()
-                    } else {
-                        null
-                    }
+                    val contentUriStr = contentUri.toString()
+                    // Load embedded cover art directly from each file instead of Android's shared albumId cache.
+                    val artUri = SurLocalArtwork.embeddedArtUriFor(contentUriStr)
                     val isSurDl = relPath.contains("Music/Sur", ignoreCase = true)
+                    val linkedPageUrl = uriToPageUrl[contentUriStr]
 
                     result.add(
                         SurTrack(
@@ -164,12 +172,13 @@ class LibraryRepository(private val context: Context) {
                             title = title,
                             artist = artist,
                             album = album,
-                            uri = contentUri.toString(),
+                            uri = contentUriStr,
                             isOnline = false,
+                            pageUrl = linkedPageUrl,
                             artworkUri = artUri,
                             durationMs = duration,
                             codecBadge = SurFormatters.codecFromName(displayName),
-                            isDownloaded = isSurDl,
+                            isDownloaded = isSurDl || linkedPageUrl != null,
                         ),
                     )
                 }
@@ -203,31 +212,119 @@ class LibraryRepository(private val context: Context) {
         } catch (_: Exception) {
             // Use URI segment fallback
         }
+        val uriStr = uri.toString()
         return SurTrack(
             id = "uri:$uri",
             title = SurFormatters.cleanTitleFromName(displayName),
             artist = "",
-            uri = uri.toString(),
+            uri = uriStr,
             isOnline = false,
+            artworkUri = SurLocalArtwork.embeddedArtUriFor(uriStr),
             codecBadge = SurFormatters.codecFromName(displayName),
         )
+    }
+
+    private fun normalizeMeta(value: String): String =
+        value.lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097f]+"), " ").trim()
+
+    private fun isSameTrack(
+        aTitle: String,
+        aArtist: String,
+        aPageUrl: String?,
+        aUri: String,
+        bTitle: String,
+        bArtist: String,
+        bPageUrl: String?,
+        bUri: String,
+    ): Boolean {
+        if (aUri.isNotBlank() && aUri == bUri) return true
+        if (!aPageUrl.isNullOrBlank() && aPageUrl == bPageUrl) return true
+        val normATitle = normalizeMeta(aTitle)
+        val normBTitle = normalizeMeta(bTitle)
+        if (normATitle.isNotBlank() && normATitle == normBTitle) {
+            val normAArtist = normalizeMeta(aArtist)
+            val normBArtist = normalizeMeta(bArtist)
+            if (normAArtist.isBlank() || normBArtist.isBlank() || normAArtist == normBArtist) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun migrateAndDeduplicateHistory(
+        raw: List<SurHistoryItem>,
+        uriToPageUrl: Map<String, String>,
+    ): List<SurHistoryItem> {
+        val cleaned = mutableListOf<SurHistoryItem>()
+        for (entry in raw) {
+            val fixedArt = if (!entry.isOnline &&
+                (entry.artworkUri.isNullOrBlank() || entry.artworkUri.startsWith("content://media/external/audio/albumart"))
+            ) {
+                SurLocalArtwork.embeddedArtUriFor(entry.uri)
+            } else {
+                entry.artworkUri
+            }
+            val fixedPageUrl = entry.pageUrl ?: uriToPageUrl[entry.uri]
+            val candidate = entry.copy(artworkUri = fixedArt, pageUrl = fixedPageUrl)
+
+            val dupIdx = cleaned.indexOfFirst { existing ->
+                isSameTrack(
+                    existing.title, existing.artist, existing.pageUrl, existing.uri,
+                    candidate.title, candidate.artist, candidate.pageUrl, candidate.uri,
+                )
+            }
+            if (dupIdx < 0) {
+                cleaned.add(candidate)
+            } else {
+                // Keep the newer entry at dupIdx, preserving any pageUrl or valid art from the older duplicate
+                val existing = cleaned[dupIdx]
+                cleaned[dupIdx] = existing.copy(
+                    pageUrl = existing.pageUrl ?: candidate.pageUrl,
+                    artworkUri = existing.artworkUri ?: candidate.artworkUri,
+                )
+            }
+        }
+        return cleaned
     }
 
     suspend fun loadHistory(): List<SurHistoryItem> = withContext(Dispatchers.IO) {
         try {
             if (!historyFile.exists()) return@withContext emptyList()
-            json.decodeFromString<List<SurHistoryItem>>(historyFile.readText())
+            val raw = json.decodeFromString<List<SurHistoryItem>>(historyFile.readText())
+            val cleaned = migrateAndDeduplicateHistory(raw, loadSavedUriToPageUrlSync())
+            if (cleaned != raw) {
+                try {
+                    historyFile.writeText(json.encodeToString(cleaned))
+                } catch (_: Exception) {
+                    // Non-fatal
+                }
+            }
+            cleaned
         } catch (_: Exception) {
             emptyList()
         }
     }
 
     suspend fun recordPlayed(track: SurTrack): List<SurHistoryItem> = withContext(Dispatchers.IO) {
+        val uriToPageUrl = loadSavedUriToPageUrlSync()
         val current = loadHistory().toMutableList()
-        val key = if (track.isOnline) track.pageUrl ?: track.uri else track.uri
+        val existingMatch = current.firstOrNull { item ->
+            isSameTrack(
+                item.title, item.artist, item.pageUrl, item.uri,
+                track.title, track.artist, track.pageUrl, track.uri,
+            )
+        }
         current.removeAll { item ->
-            val itemKey = if (item.isOnline) item.pageUrl ?: item.uri else item.uri
-            itemKey == key
+            isSameTrack(
+                item.title, item.artist, item.pageUrl, item.uri,
+                track.title, track.artist, track.pageUrl, track.uri,
+            )
+        }
+        val effectivePageUrl = track.pageUrl ?: existingMatch?.pageUrl ?: uriToPageUrl[track.uri]
+        val effectiveArt = if (!track.isOnline) {
+            SurLocalArtwork.embeddedArtUriFor(track.uri)
+        } else {
+            track.artworkUri ?: existingMatch?.artworkUri
         }
         current.add(
             0,
@@ -237,8 +334,8 @@ class LibraryRepository(private val context: Context) {
                 artist = track.artist,
                 uri = track.uri,
                 isOnline = track.isOnline,
-                pageUrl = track.pageUrl,
-                artworkUri = track.artworkUri,
+                pageUrl = effectivePageUrl,
+                artworkUri = effectiveArt,
                 durationMs = track.durationMs,
                 codecBadge = track.codecBadge,
             ),

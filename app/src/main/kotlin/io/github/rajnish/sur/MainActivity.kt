@@ -13,7 +13,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import coil.Coil
 import io.github.rajnish.sur.ui.SurApp
+import io.github.rajnish.sur.ui.SurLocalArtwork
 import io.github.rajnish.sur.ui.SurViewModel
 import io.github.rajnish.sur.ui.theme.SurTheme
 
@@ -46,6 +48,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Coil.setImageLoader(SurLocalArtwork.imageLoader(applicationContext))
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
