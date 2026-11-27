@@ -1,0 +1,354 @@
+package io.github.rajnish.sur.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import io.github.rajnish.sur.model.ResolvedAudio
+import io.github.rajnish.sur.model.SurFormatters
+import io.github.rajnish.sur.model.SurSearchResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request as OkRequest
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.schabi.newpipe.extractor.MediaFormat
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.downloader.Downloader
+import org.schabi.newpipe.extractor.downloader.Request
+import org.schabi.newpipe.extractor.downloader.Response
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class YouTubeRepository {
+    companion object {
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"
+
+        @Volatile
+        private var initialized = false
+
+        val sharedHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .build()
+        }
+
+        private fun ensureInit() {
+            if (initialized) return
+            synchronized(this) {
+                if (!initialized) {
+                    NewPipe.init(OkHttpDownloader(sharedHttpClient))
+                    initialized = true
+                }
+            }
+        }
+    }
+
+    private class OkHttpDownloader(private val client: OkHttpClient) : Downloader() {
+        override fun execute(request: Request): Response {
+            val method = request.httpMethod()
+            val bodyBytes = request.dataToSend()
+            val okBody = when {
+                bodyBytes != null -> bodyBytes.toRequestBody(null)
+                method.equals("POST", ignoreCase = true) -> ByteArray(0).toRequestBody(null)
+                else -> null
+            }
+
+            val builder = OkRequest.Builder()
+                .method(method, okBody)
+                .url(request.url())
+                .header("User-Agent", USER_AGENT)
+
+            request.headers().forEach { (key, values) ->
+                builder.removeHeader(key)
+                values.forEach { v -> builder.addHeader(key, v) }
+            }
+
+            client.newCall(builder.build()).execute().use { resp ->
+                if (resp.code == 429) {
+                    throw ReCaptchaException("reCaptcha Challenge requested", request.url())
+                }
+                val bodyStr = resp.body?.string()
+                return Response(
+                    resp.code,
+                    resp.message,
+                    resp.headers.toMultimap(),
+                    bodyStr,
+                    resp.request.url.toString(),
+                )
+            }
+        }
+    }
+
+    suspend fun search(query: String): List<SurSearchResult> = withContext(Dispatchers.IO) {
+        ensureInit()
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+
+        if (SurFormatters.looksLikeUrl(trimmed)) {
+            val normalized = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                trimmed
+            } else {
+                "https://$trimmed"
+            }
+            val extractor = ServiceList.YouTube.getStreamExtractor(normalized)
+            extractor.fetchPage()
+            val thumb = extractor.thumbnails.maxByOrNull { it.width }?.url
+            return@withContext listOf(
+                SurSearchResult(
+                    title = extractor.name.ifBlank { "Online Track" },
+                    artist = extractor.uploaderName.ifBlank { "YouTube" },
+                    durationSecs = extractor.length,
+                    pageUrl = normalized,
+                    thumbnailUrl = thumb,
+                ),
+            )
+        }
+
+        val searchExtractor = ServiceList.YouTube.getSearchExtractor(trimmed)
+        searchExtractor.fetchPage()
+        searchExtractor.initialPage.items
+            .filterIsInstance<StreamInfoItem>()
+            .filter { it.duration >= 0 }
+            .take(15)
+            .map { item ->
+                SurSearchResult(
+                    title = item.name.ifBlank { "Untitled" },
+                    artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
+                    durationSecs = item.duration,
+                    pageUrl = item.url,
+                    thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
+                )
+            }
+    }
+
+    suspend fun resolveBestAudio(pageUrl: String, preferM4a: Boolean = false): ResolvedAudio =
+        withContext(Dispatchers.IO) {
+            ensureInit()
+            val extractor = ServiceList.YouTube.getStreamExtractor(pageUrl)
+            extractor.fetchPage()
+
+            val candidates = extractor.audioStreams.filter { !it.content.isNullOrBlank() }
+            val best = pickBestAudioStream(candidates, preferM4a)
+                ?: throw IOException("No playable audio stream found for this track")
+
+            val fmt = best.format
+            val (ext, mime, badge) = when (fmt) {
+                MediaFormat.M4A, MediaFormat.MPEG_4 -> Triple("m4a", "audio/mp4", "M4A")
+                MediaFormat.WEBMA, MediaFormat.WEBMA_OPUS -> Triple("webm", "audio/webm", "OPUS")
+                MediaFormat.OPUS -> Triple("opus", "audio/opus", "OPUS")
+                MediaFormat.MP3 -> Triple("mp3", "audio/mpeg", "MP3")
+                else -> Triple("m4a", fmt?.mimeType ?: "audio/mp4", (fmt?.suffix ?: "AUDIO").uppercase())
+            }
+
+            val thumb = extractor.thumbnails.maxByOrNull { it.width }?.url
+            val durMs = if (extractor.length > 0L) extractor.length * 1000L else 0L
+
+            val related = try {
+                extractor.relatedItems?.items
+                    ?.filterIsInstance<StreamInfoItem>()
+                    ?.filter { it.duration in 30..1200 && it.url != pageUrl }
+                    ?.take(10)
+                    ?.map { item ->
+                        SurSearchResult(
+                            title = item.name.ifBlank { "Untitled" },
+                            artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
+                            durationSecs = item.duration,
+                            pageUrl = item.url,
+                            thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
+                        )
+                    }
+                    ?: emptyList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+
+            ResolvedAudio(
+                streamUrl = best.content,
+                title = extractor.name.ifBlank { "Online Track" },
+                artist = extractor.uploaderName.ifBlank { "YouTube" },
+                durationMs = durMs,
+                thumbnailUrl = thumb,
+                codecBadge = badge,
+                mimeType = mime,
+                fileExt = ext,
+                related = related,
+            )
+        }
+
+    private fun pickBestAudioStream(streams: List<AudioStream>, preferM4a: Boolean): AudioStream? {
+        if (streams.isEmpty()) return null
+        if (preferM4a) {
+            val m4as = streams.filter { it.format == MediaFormat.M4A || it.format == MediaFormat.MPEG_4 }
+            if (m4as.isNotEmpty()) return m4as.maxByOrNull { it.averageBitrate }
+        }
+        val preferred = streams.filter {
+            it.format == MediaFormat.M4A ||
+                it.format == MediaFormat.WEBMA_OPUS ||
+                it.format == MediaFormat.WEBMA ||
+                it.format == MediaFormat.OPUS
+        }
+        val pool = preferred.ifEmpty { streams }
+        return pool.maxWithOrNull(
+            compareBy<AudioStream> { it.averageBitrate }
+                .thenBy { if (it.format == MediaFormat.M4A) 1 else 0 },
+        )
+    }
+
+    private fun fetchSquareCoverJpeg(url: String?): ByteArray? {
+        if (url.isNullOrBlank()) return null
+        return try {
+            val req = OkRequest.Builder().url(url).header("User-Agent", USER_AGENT).build()
+            sharedHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val raw = resp.body?.bytes() ?: return null
+                val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return raw
+                val side = minOf(bmp.width, bmp.height)
+                val x = (bmp.width - side) / 2
+                val y = (bmp.height - side) / 2
+                val cropped = Bitmap.createBitmap(bmp, x, y, side, side)
+                val target = if (side > 640) {
+                    Bitmap.createScaledBitmap(cropped, 640, 640, true)
+                } else {
+                    cropped
+                }
+                val out = ByteArrayOutputStream()
+                target.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                if (target !== cropped) target.recycle()
+                if (cropped !== bmp) cropped.recycle()
+                bmp.recycle()
+                out.toByteArray()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun downloadBestAudio(
+        context: Context,
+        pageUrl: String,
+        titleHint: String?,
+        onProgress: (Float) -> Unit = {},
+    ): Pair<Uri, String> = withContext(Dispatchers.IO) {
+        onProgress(0.02f)
+        // Prefer M4A so we can embed native cover art + title/artist tags universally across Android
+        val resolved = resolveBestAudio(pageUrl, preferM4a = true)
+        val actualExt = if (resolved.mimeType == "audio/webm") "webm" else resolved.fileExt
+        val baseName = SurFormatters.sanitizeFileName(
+            resolved.title.ifBlank { titleHint ?: "Sur_Track" },
+        )
+        val displayName = "$baseName.$actualExt"
+
+        val req = OkRequest.Builder()
+            .url(resolved.streamUrl)
+            .header("User-Agent", USER_AGENT)
+            .build()
+
+        val rawAudioBytes = sharedHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Download failed (HTTP ${resp.code})")
+            }
+            val body = resp.body ?: throw IOException("Empty audio response")
+            val total = body.contentLength()
+            val buffer = ByteArray(32 * 1024)
+            val baos = ByteArrayOutputStream(if (total > 0 && total < 64_000_000) total.toInt() else 4_000_000)
+            var downloaded = 0L
+            var lastReported = 0.02f
+            body.byteStream().use { input ->
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    baos.write(buffer, 0, n)
+                    downloaded += n
+                    if (total > 0L) {
+                        val frac = (0.05f + 0.85f * (downloaded.toFloat() / total.toFloat())).coerceIn(0.05f, 0.90f)
+                        if (frac - lastReported >= 0.03f) {
+                            lastReported = frac
+                            onProgress(frac)
+                        }
+                    }
+                }
+            }
+            baos.toByteArray()
+        }
+
+        // Embed cover art + title + artist metadata into M4A container
+        val finalBytes = if (actualExt == "m4a") {
+            onProgress(0.92f)
+            val coverJpeg = fetchSquareCoverJpeg(resolved.thumbnailUrl)
+            try {
+                Mp4Tagger.embedMetadata(
+                    mp4Bytes = rawAudioBytes,
+                    title = resolved.title,
+                    artist = resolved.artist,
+                    album = "Sur",
+                    coverJpeg = coverJpeg,
+                )
+            } catch (_: Exception) {
+                rawAudioBytes
+            }
+        } else {
+            rawAudioBytes
+        }
+
+        onProgress(0.96f)
+        val savedUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Audio.Media.TITLE, resolved.title)
+                put(MediaStore.Audio.Media.ARTIST, resolved.artist)
+                put(MediaStore.Audio.Media.ALBUM, "Sur")
+                put(MediaStore.Audio.Media.MIME_TYPE, resolved.mimeType)
+                put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/Sur")
+                put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val itemUri = resolver.insert(collection, values)
+                ?: throw IOException("Unable to create file in Music/Sur")
+            try {
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    out.write(finalBytes)
+                } ?: throw IOException("Unable to open output stream")
+
+                val done = ContentValues().apply {
+                    put(MediaStore.Audio.Media.IS_PENDING, 0)
+                }
+                resolver.update(itemUri, done, null, null)
+                itemUri
+            } catch (e: Exception) {
+                resolver.delete(itemUri, null, null)
+                throw e
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                "Sur",
+            )
+            dir.mkdirs()
+            val outFile = File(dir, displayName)
+            FileOutputStream(outFile).use { out ->
+                out.write(finalBytes)
+            }
+            Uri.fromFile(outFile)
+        }
+        onProgress(1f)
+        savedUri to displayName
+    }
+}

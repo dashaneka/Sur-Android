@@ -1,0 +1,421 @@
+package io.github.rajnish.sur.ui
+
+import android.app.Application
+import android.content.ComponentName
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
+import android.net.Uri
+import androidx.compose.ui.graphics.Color
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import androidx.palette.graphics.Palette
+import coil.ImageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import com.google.common.util.concurrent.ListenableFuture
+import io.github.rajnish.sur.data.LibraryRepository
+import io.github.rajnish.sur.data.LyricsRepository
+import io.github.rajnish.sur.data.YouTubeRepository
+import io.github.rajnish.sur.model.LyricsResult
+import io.github.rajnish.sur.model.SleepTimerState
+import io.github.rajnish.sur.model.SurHistoryItem
+import io.github.rajnish.sur.model.SurRepeatMode
+import io.github.rajnish.sur.model.SurSearchResult
+import io.github.rajnish.sur.model.SurTrack
+import io.github.rajnish.sur.playback.SurPlaybackHub
+import io.github.rajnish.sur.playback.SurPlaybackService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+val SurDefaultAccent = Color(0xFF927BFF)
+val SurDefaultTint = Color(0xFF2B205C)
+
+data class SurUiState(
+    val currentTrack: SurTrack? = null,
+    val isPlaying: Boolean = false,
+    val isLoadingTrack: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val shuffle: Boolean = false,
+    val repeat: SurRepeatMode = SurRepeatMode.OFF,
+    val radioEnabled: Boolean = true,
+    val sleepTimer: SleepTimerState = SleepTimerState(),
+    val queue: List<SurTrack> = emptyList(),
+    val queuePosition: Int = -1,
+    val accentColor: Color = SurDefaultAccent,
+    val tintColor: Color = SurDefaultTint,
+    val downloadedTracks: List<SurTrack> = emptyList(),
+    val deviceTracks: List<SurTrack> = emptyList(),
+    val historyItems: List<SurHistoryItem> = emptyList(),
+    val searchQuery: String = "",
+    val searchResults: List<SurSearchResult> = emptyList(),
+    val isSearching: Boolean = false,
+    val searchError: String? = null,
+    val downloadProgress: Map<String, Float> = emptyMap(),
+    val savedUrls: Set<String> = emptySet(),
+    val lyrics: LyricsResult = LyricsResult(),
+    val isLoadingLyrics: Boolean = false,
+    val lyricsTrackId: String? = null,
+    val hasAudioPermission: Boolean = false,
+)
+
+class SurViewModel(application: Application) : AndroidViewModel(application) {
+    private val appContext = application.applicationContext
+    private val libraryRepo = LibraryRepository(appContext)
+    private val ytRepo = YouTubeRepository()
+    private val lyricsRepo = LyricsRepository()
+
+    private val _uiState = MutableStateFlow(SurUiState())
+    val uiState: StateFlow<SurUiState> = _uiState.asStateFlow()
+
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val messages: SharedFlow<String> = _messages.asSharedFlow()
+
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var paletteJob: Job? = null
+    private var lyricsJob: Job? = null
+    private var lastArtUri: String? = null
+    private var lastTrackId: String? = null
+    private var lastHistoryVersion: Int = -1
+
+    init {
+        connectPlaybackService()
+        observePlaybackHub()
+        refreshLibrary()
+        startPositionTicker()
+    }
+
+    private fun connectPlaybackService() {
+        val token = SessionToken(appContext, ComponentName(appContext, SurPlaybackService::class.java))
+        val future = MediaController.Builder(appContext, token).buildAsync()
+        controllerFuture = future
+        future.addListener(
+            {
+                try {
+                    future.get()
+                } catch (_: Exception) {
+                    // Service will reconnect when needed
+                }
+            },
+            ContextCompat.getMainExecutor(appContext),
+        )
+    }
+
+    private fun observePlaybackHub() {
+        viewModelScope.launch {
+            SurPlaybackHub.state.collectLatest { snap ->
+                val artUri = snap.currentTrack?.artworkUri
+                if (artUri != lastArtUri) {
+                    lastArtUri = artUri
+                    extractPaletteFor(artUri)
+                }
+                val tid = snap.currentTrack?.id
+                if (tid != lastTrackId) {
+                    lastTrackId = tid
+                    _uiState.update { it.copy(lyrics = LyricsResult(), lyricsTrackId = null, isLoadingLyrics = false) }
+                }
+                if (snap.historyVersion != lastHistoryVersion) {
+                    lastHistoryVersion = snap.historyVersion
+                    val history = libraryRepo.loadHistory()
+                    _uiState.update { it.copy(historyItems = history) }
+                }
+                _uiState.update {
+                    it.copy(
+                        currentTrack = snap.currentTrack,
+                        isPlaying = snap.isPlaying,
+                        isLoadingTrack = snap.isLoadingTrack,
+                        positionMs = snap.positionMs,
+                        durationMs = snap.durationMs,
+                        shuffle = snap.shuffle,
+                        repeat = snap.repeat,
+                        radioEnabled = snap.radioEnabled,
+                        sleepTimer = snap.sleepTimer,
+                        queue = snap.queue,
+                        queuePosition = snap.queuePosition,
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            SurPlaybackHub.events.collectLatest { msg ->
+                _messages.tryEmit(msg)
+            }
+        }
+    }
+
+    private fun startPositionTicker() {
+        viewModelScope.launch {
+            while (isActive) {
+                SurPlaybackHub.pollPosition()
+                delay(260L)
+            }
+        }
+    }
+
+    fun onPermissionChanged(granted: Boolean) {
+        _uiState.update { it.copy(hasAudioPermission = granted) }
+        refreshLibrary()
+    }
+
+    fun refreshLibrary() {
+        viewModelScope.launch {
+            val downloaded = libraryRepo.loadDownloadedTracks()
+            val device = libraryRepo.loadAllLocalAudio()
+            val history = libraryRepo.loadHistory()
+            val savedMap = libraryRepo.loadSavedUrlMap()
+            _uiState.update {
+                it.copy(
+                    downloadedTracks = downloaded,
+                    deviceTracks = device,
+                    historyItems = history,
+                    savedUrls = savedMap.keys,
+                )
+            }
+        }
+    }
+
+    fun openExternalUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val tracks = uris.map { libraryRepo.trackFromContentUri(it) }
+        playQueue(tracks, 0)
+    }
+
+    fun playQueue(tracks: List<SurTrack>, startIndex: Int) {
+        if (tracks.isEmpty()) return
+        connectPlaybackService()
+        SurPlaybackHub.playQueue(tracks, startIndex)
+    }
+
+    fun playHistoryItem(item: SurHistoryItem) {
+        val allHistory = _uiState.value.historyItems
+        val idx = allHistory.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+        val tracks = allHistory.map { h ->
+            SurTrack(
+                id = h.id,
+                title = h.title,
+                artist = h.artist,
+                uri = if (h.isOnline) "" else h.uri,
+                isOnline = h.isOnline,
+                pageUrl = h.pageUrl,
+                artworkUri = h.artworkUri,
+                durationMs = h.durationMs,
+                codecBadge = h.codecBadge,
+            )
+        }
+        if (tracks.isNotEmpty()) {
+            playQueue(tracks, idx)
+        }
+    }
+
+    fun playSearchResult(result: SurSearchResult) {
+        val allResults = _uiState.value.searchResults
+        val idx = allResults.indexOfFirst { it.pageUrl == result.pageUrl }.coerceAtLeast(0)
+        val tracks = (allResults.ifEmpty { listOf(result) }).map { r ->
+            SurTrack(
+                id = "online:${r.pageUrl}",
+                title = r.title,
+                artist = r.artist,
+                uri = "",
+                isOnline = true,
+                pageUrl = r.pageUrl,
+                artworkUri = r.thumbnailUrl,
+                durationMs = (r.durationSecs.coerceAtLeast(0L)) * 1000L,
+            )
+        }
+        playQueue(tracks, idx)
+    }
+
+    fun addSearchResultToQueue(result: SurSearchResult) {
+        val track = SurTrack(
+            id = "online:${result.pageUrl}",
+            title = result.title,
+            artist = result.artist,
+            uri = "",
+            isOnline = true,
+            pageUrl = result.pageUrl,
+            artworkUri = result.thumbnailUrl,
+            durationMs = (result.durationSecs.coerceAtLeast(0L)) * 1000L,
+        )
+        val startedNow = SurPlaybackHub.appendTrack(track)
+        if (!startedNow) {
+            postMessage("Added to Up Next: ${result.title}")
+        }
+    }
+
+    fun jumpToQueueIndex(index: Int) { SurPlaybackHub.jumpTo(index) }
+    fun togglePlayPause() { SurPlaybackHub.togglePlayPause() }
+    fun seekTo(ms: Long) { SurPlaybackHub.seekTo(ms) }
+    fun skipNext() { SurPlaybackHub.skipNext() }
+    fun skipPrevious() { SurPlaybackHub.skipPrevious() }
+    fun toggleRadio() { SurPlaybackHub.toggleRadio() }
+    fun setSleepTimerMinutes(minutes: Int) { SurPlaybackHub.setSleepTimerMinutes(minutes) }
+    fun setSleepTimerEndOfTrack() { SurPlaybackHub.setSleepTimerEndOfTrack() }
+    fun cancelSleepTimer() { SurPlaybackHub.cancelSleepTimer() }
+
+    fun toggleShuffle() {
+        val on = SurPlaybackHub.toggleShuffle()
+        postMessage(if (on) "Shuffle on" else "Shuffle off")
+    }
+
+    fun cycleRepeat() {
+        val mode = SurPlaybackHub.cycleRepeat()
+        postMessage(mode.label())
+    }
+
+    fun loadLyricsForCurrent() {
+        val track = _uiState.value.currentTrack ?: return
+        if (_uiState.value.lyricsTrackId == track.id && !_uiState.value.isLoadingLyrics) return
+        lyricsJob?.cancel()
+        _uiState.update { it.copy(isLoadingLyrics = true, lyrics = LyricsResult(), lyricsTrackId = track.id) }
+        lyricsJob = viewModelScope.launch {
+            val res = lyricsRepo.fetchLyrics(track.title, track.artist, _uiState.value.durationMs)
+            _uiState.update { st ->
+                if (st.currentTrack?.id == track.id) {
+                    st.copy(lyrics = res, isLoadingLyrics = false, lyricsTrackId = track.id)
+                } else {
+                    st
+                }
+            }
+        }
+    }
+
+    fun clearHistory() {
+        viewModelScope.launch {
+            libraryRepo.clearHistory()
+            _uiState.update { it.copy(historyItems = emptyList()) }
+            postMessage("Cleared playback history")
+        }
+    }
+
+    fun onSearchQueryChanged(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    fun runOnlineSearch(explicitQuery: String? = null) {
+        val q = (explicitQuery ?: _uiState.value.searchQuery).trim()
+        if (q.isEmpty()) return
+        _uiState.update { it.copy(searchQuery = q, isSearching = true, searchError = null) }
+        viewModelScope.launch {
+            try {
+                val results = ytRepo.search(q)
+                _uiState.update {
+                    it.copy(
+                        searchResults = results,
+                        isSearching = false,
+                        searchError = if (results.isEmpty()) "No results found" else null,
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isSearching = false,
+                        searchError = e.message ?: "Search failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadOnline(pageUrl: String, titleHint: String) {
+        val st = _uiState.value
+        if (pageUrl in st.downloadProgress || pageUrl in st.savedUrls) return
+        _uiState.update { it.copy(downloadProgress = it.downloadProgress + (pageUrl to 0.01f)) }
+        postMessage("Saving best audio + cover art: $titleHint")
+
+        viewModelScope.launch {
+            try {
+                val (savedUri, fileName) = ytRepo.downloadBestAudio(
+                    context = appContext,
+                    pageUrl = pageUrl,
+                    titleHint = titleHint,
+                    onProgress = { pct ->
+                        _uiState.update { cur ->
+                            cur.copy(downloadProgress = cur.downloadProgress + (pageUrl to pct))
+                        }
+                    },
+                )
+                val updatedMap = libraryRepo.recordSavedDownload(pageUrl, savedUri)
+                _uiState.update {
+                    it.copy(
+                        downloadProgress = it.downloadProgress - pageUrl,
+                        savedUrls = updatedMap.keys,
+                    )
+                }
+                refreshLibrary()
+                postMessage("Saved to Music/Sur: $fileName")
+            } catch (e: Exception) {
+                _uiState.update { it.copy(downloadProgress = it.downloadProgress - pageUrl) }
+                postMessage("Download failed: ${e.message ?: "error"}")
+            }
+        }
+    }
+
+    private fun extractPaletteFor(artworkUri: String?) {
+        paletteJob?.cancel()
+        if (artworkUri.isNullOrBlank()) {
+            _uiState.update { it.copy(accentColor = SurDefaultAccent, tintColor = SurDefaultTint) }
+            return
+        }
+        paletteJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val loader = ImageLoader(appContext)
+                val req = ImageRequest.Builder(appContext)
+                    .data(artworkUri)
+                    .size(160)
+                    .allowHardware(false)
+                    .build()
+                val res = loader.execute(req)
+                val bmp: Bitmap? = (res as? SuccessResult)?.drawable?.let { (it as? BitmapDrawable)?.bitmap }
+                if (bmp != null) {
+                    val palette = Palette.from(bmp).generate()
+                    val accentInt = palette.getVibrantColor(
+                        palette.getLightVibrantColor(
+                            palette.getDominantColor(0xFF927BFF.toInt()),
+                        ),
+                    )
+                    val tintInt = palette.getDarkVibrantColor(
+                        palette.getDarkMutedColor(
+                            palette.getDominantColor(0xFF2B205C.toInt()),
+                        ),
+                    )
+                    withContext(Dispatchers.Main) {
+                        _uiState.update {
+                            it.copy(
+                                accentColor = Color(accentInt),
+                                tintColor = Color(tintInt),
+                            )
+                        }
+                    }
+                } else {
+                    _uiState.update { it.copy(accentColor = SurDefaultAccent, tintColor = SurDefaultTint) }
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(accentColor = SurDefaultAccent, tintColor = SurDefaultTint) }
+            }
+        }
+    }
+
+    private fun postMessage(msg: String) {
+        _messages.tryEmit(msg)
+    }
+
+    override fun onCleared() {
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        super.onCleared()
+    }
+}
