@@ -103,6 +103,10 @@ class SurWidgetProvider : AppWidgetProvider() {
                 widgetScope.launch {
                     val rawBmp = (if (!artUri.isNullOrBlank()) loadWidgetBitmap(context, artUri) else null)
                         ?: io.github.rajnish.sur.ui.SurLocalArtwork.heroBitmap(context)
+                        ?: io.github.rajnish.sur.ui.SurLocalArtwork.renderTintedVinylBitmap(
+                            context,
+                            "${track.title}|${track.artist}",
+                        )
                         ?: return@launch
                     val cardBmp = centerCropRounded(rawBmp, 420, 420, 44f)
                     val thumbBmp = centerCropRounded(rawBmp, 180, 180, 32f)

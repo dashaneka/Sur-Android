@@ -120,10 +120,12 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     private fun observePlaybackHub() {
         viewModelScope.launch {
             SurPlaybackHub.state.collectLatest { snap ->
-                val artUri = snap.currentTrack?.artworkUri
-                if (artUri != lastArtUri) {
-                    lastArtUri = artUri
-                    extractPaletteFor(artUri)
+                val curTrack = snap.currentTrack
+                val artKey = "${curTrack?.id}|${curTrack?.artworkUri}"
+                if (artKey != lastArtUri) {
+                    lastArtUri = artKey
+                    val seed = if (curTrack != null) "${curTrack.title}|${curTrack.artist}" else ""
+                    extractPaletteFor(curTrack?.artworkUri, seed)
                 }
                 val tid = snap.currentTrack?.id
                 if (tid != lastTrackId) {
@@ -366,7 +368,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun extractPaletteFor(artworkUri: String?) {
+    private fun extractPaletteFor(artworkUri: String?, trackSeed: String) {
         paletteJob?.cancel()
         paletteJob = viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -401,6 +403,16 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                             it.copy(
                                 accentColor = Color(accentInt),
                                 tintColor = Color(tintInt),
+                            )
+                        }
+                    }
+                } else if (trackSeed.isNotBlank()) {
+                    val vinyl = SurLocalArtwork.paletteForTrack(trackSeed)
+                    withContext(Dispatchers.Main) {
+                        _uiState.update {
+                            it.copy(
+                                accentColor = vinyl.ink,
+                                tintColor = vinyl.backdropTint,
                             )
                         }
                     }

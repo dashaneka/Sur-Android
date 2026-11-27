@@ -107,11 +107,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -120,6 +122,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import io.github.rajnish.sur.R
 import io.github.rajnish.sur.model.LyricsResult
 import io.github.rajnish.sur.model.SleepTimerState
 import io.github.rajnish.sur.model.SurFormatters
@@ -511,16 +514,21 @@ private fun LibraryTab(
                                 if (heroBitmap == null) {
                                     Box(
                                         modifier = Modifier
-                                            .size(56.dp)
-                                            .clip(CircleShape)
-                                            .background(accent.copy(alpha = 0.18f)),
+                                            .size(84.dp)
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .background(
+                                                Brush.radialGradient(
+                                                    listOf(accent.copy(alpha = 0.24f), Color(0xFF151520)),
+                                                ),
+                                            ),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        Icon(
-                                            Icons.Rounded.MusicNote,
+                                        Image(
+                                            painter = painterResource(id = R.drawable.sur_default_vinyl),
                                             contentDescription = null,
-                                            tint = accent,
-                                            modifier = Modifier.size(28.dp),
+                                            colorFilter = ColorFilter.tint(accent),
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize().padding(4.dp),
                                         )
                                     }
                                 }
@@ -910,7 +918,7 @@ private fun TrackRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            ArtworkThumbnail(uri = track.artworkUri, size = 46.dp, accent = accent)
+            ArtworkThumbnail(uri = track.artworkUri, size = 46.dp, seed = "${track.title}|${track.artist}")
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = track.title,
@@ -971,7 +979,7 @@ private fun HistoryRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            ArtworkThumbnail(uri = item.artworkUri, size = 44.dp, accent = accent)
+            ArtworkThumbnail(uri = item.artworkUri, size = 44.dp, seed = "${item.title}|${item.artist}")
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = item.title,
@@ -1033,7 +1041,7 @@ private fun SearchResultRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            ArtworkThumbnail(uri = result.thumbnailUrl, size = 48.dp, accent = accent)
+            ArtworkThumbnail(uri = result.thumbnailUrl, size = 48.dp, seed = "${result.title}|${result.artist}")
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = result.title,
@@ -1126,7 +1134,7 @@ private fun MiniPlayerBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                ArtworkThumbnail(uri = track.artworkUri, size = 42.dp, accent = accent)
+                ArtworkThumbnail(uri = track.artworkUri, size = 42.dp, seed = "${track.title}|${track.artist}")
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = track.title,
@@ -1374,11 +1382,9 @@ private fun NowPlayingScreen(
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {
-                            Icon(
-                                Icons.Rounded.MusicNote,
-                                contentDescription = null,
-                                tint = accent.copy(alpha = 0.7f),
-                                modifier = Modifier.size(88.dp),
+                            DefaultVinylArt(
+                                seed = "${track.title}|${track.artist}",
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
                         if (!track.artworkUri.isNullOrBlank()) {
@@ -1795,10 +1801,36 @@ private fun QueueSheetContent(
 }
 
 @Composable
+private fun DefaultVinylArt(
+    seed: String,
+    modifier: Modifier = Modifier,
+) {
+    val palette = remember(seed) { SurLocalArtwork.paletteForTrack(seed) }
+    Box(
+        modifier = modifier.background(
+            Brush.radialGradient(
+                colors = listOf(palette.sleeveCenter, palette.sleeveEdge),
+            ),
+        ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            painter = painterResource(id = R.drawable.sur_default_vinyl),
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(palette.ink),
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(4.dp),
+        )
+    }
+}
+
+@Composable
 private fun ArtworkThumbnail(
     uri: String?,
     size: androidx.compose.ui.unit.Dp,
-    accent: Color,
+    seed: String,
 ) {
     val context = LocalContext.current
     val fallbackHero = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
@@ -1818,11 +1850,9 @@ private fun ArtworkThumbnail(
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
-            Icon(
-                Icons.Rounded.MusicNote,
-                contentDescription = null,
-                tint = accent.copy(alpha = 0.8f),
-                modifier = Modifier.size(size * 0.5f),
+            DefaultVinylArt(
+                seed = seed,
+                modifier = Modifier.fillMaxSize(),
             )
         }
         if (!uri.isNullOrBlank()) {

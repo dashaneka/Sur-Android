@@ -3,10 +3,19 @@ package io.github.rajnish.sur.ui
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import android.graphics.RadialGradient
+import android.graphics.Rect
+import android.graphics.Shader
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import coil.ImageLoader
 import coil.decode.DataSource
 import coil.decode.ImageSource
@@ -14,20 +23,44 @@ import coil.fetch.FetchResult
 import coil.fetch.Fetcher
 import coil.fetch.SourceResult
 import coil.request.Options
+import io.github.rajnish.sur.R
 import okio.Buffer
 import java.io.IOException
+import kotlin.math.abs
+
+data class VinylPalette(
+    val sleeveCenter: Color,
+    val sleeveEdge: Color,
+    val ink: Color,
+    val backdropTint: Color,
+)
 
 /**
  * Provides:
  * 1. Optional local hero/fallback artwork from gitignored `assets/images/sur_hero_bg.webp`
- *    (public builds omit this file and cleanly receive `null`, falling back to default UI icons).
- * 2. A shared Coil [ImageLoader] with a custom [EmbeddedAudioArtFetcher] (`sur-art://...`) that
+ *    (public builds omit this file and automatically use Sur's dynamic color-shifting vinyl art).
+ * 2. Deterministic per-track curated vinyl-sleeve color palettes so every untagged song gets its
+ *    own signature color across thumbnails, Now Playing, adaptive accents, and home screen widgets.
+ * 3. A shared Coil [ImageLoader] with a custom [EmbeddedAudioArtFetcher] (`sur-art://...`) that
  *    extracts cover art directly from each individual audio file via [MediaMetadataRetriever]
  *    instead of relying on Android MediaStore's shared `albumId` cover cache.
  */
 object SurLocalArtwork {
     const val EMBEDDED_ART_SCHEME = "sur-art"
     private const val HERO_ASSET_PATH = "images/sur_hero_bg.webp"
+
+    private val vinylPalettes = listOf(
+        VinylPalette(Color(0xFF261F4D), Color(0xFF121024), Color(0xFFB59CFF), Color(0xFF2B205C)), // Midnight Indigo
+        VinylPalette(Color(0xFF47251D), Color(0xFF1E100E), Color(0xFFFFB78A), Color(0xFF4A251B)), // Warm Terracotta
+        VinylPalette(Color(0xFF143C36), Color(0xFF0A1D1B), Color(0xFF7CF2D2), Color(0xFF153D36)), // Deep Emerald
+        VinylPalette(Color(0xFF4A1931), Color(0xFF1F0C17), Color(0xFFFF92BE), Color(0xFF4A1B33)), // Crimson Rose
+        VinylPalette(Color(0xFF143347), Color(0xFF0A1824), Color(0xFF7CD6FF), Color(0xFF16354A)), // Ocean Teal
+        VinylPalette(Color(0xFF3A1D4D), Color(0xFF190D24), Color(0xFFE09EFF), Color(0xFF3C1F52)), // Royal Plum
+        VinylPalette(Color(0xFF1A2952), Color(0xFF0C1326), Color(0xFF8EB8FF), Color(0xFF1B2B54)), // Cobalt Night
+        VinylPalette(Color(0xFF453014), Color(0xFF1E160A), Color(0xFFFFD07A), Color(0xFF473114)), // Amber Espresso
+        VinylPalette(Color(0xFF213D1C), Color(0xFF0E1C0D), Color(0xFFA8F096), Color(0xFF223F1D)), // Forest Sage
+        VinylPalette(Color(0xFF4D1E26), Color(0xFF210E13), Color(0xFFFF9E9E), Color(0xFF4D1F28)), // Sunset Coral
+    )
 
     @Volatile
     private var loaded = false
@@ -39,7 +72,17 @@ object SurLocalArtwork {
     private var cachedImageBitmap: ImageBitmap? = null
 
     @Volatile
+    private var cachedVinylBitmap: Bitmap? = null
+
+    @Volatile
     private var sharedLoader: ImageLoader? = null
+
+    fun paletteForTrack(seed: String): VinylPalette {
+        val norm = seed.trim().lowercase()
+        if (norm.isEmpty()) return vinylPalettes[0]
+        val hash = abs(norm.hashCode())
+        return vinylPalettes[hash % vinylPalettes.size]
+    }
 
     fun embeddedArtUriFor(audioUri: String): String =
         "$EMBEDDED_ART_SCHEME://${Uri.encode(audioUri)}"
@@ -109,6 +152,46 @@ object SurLocalArtwork {
     fun heroImageBitmap(context: Context): ImageBitmap? {
         if (!loaded) heroBitmap(context)
         return cachedImageBitmap
+    }
+
+    /**
+     * Renders the hand-drawn vinyl drawable tinted with the track's deterministic palette onto a
+     * square Bitmap (used by the Home Screen Widget on public builds when a track has no art).
+     */
+    fun renderTintedVinylBitmap(context: Context, seed: String, sizePx: Int = 420): Bitmap? {
+        return try {
+            val mask = cachedVinylBitmap ?: synchronized(this) {
+                cachedVinylBitmap ?: BitmapFactory.decodeResource(
+                    context.applicationContext.resources,
+                    R.drawable.sur_default_vinyl,
+                )?.also { cachedVinylBitmap = it }
+            } ?: return null
+
+            val palette = paletteForTrack(seed)
+            val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    sizePx * 0.5f,
+                    sizePx * 0.45f,
+                    sizePx * 0.72f,
+                    palette.sleeveCenter.toArgb(),
+                    palette.sleeveEdge.toArgb(),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawRect(0f, 0f, sizePx.toFloat(), sizePx.toFloat(), bgPaint)
+
+            val pad = (sizePx * 0.04f).toInt()
+            val dst = Rect(pad, pad, sizePx - pad, sizePx - pad)
+            val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                colorFilter = PorterDuffColorFilter(palette.ink.toArgb(), PorterDuff.Mode.SRC_IN)
+            }
+            canvas.drawBitmap(mask, null, dst, inkPaint)
+            out
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private class EmbeddedAudioArtFetcher(
