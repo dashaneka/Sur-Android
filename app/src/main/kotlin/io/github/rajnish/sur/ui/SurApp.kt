@@ -1,5 +1,6 @@
 package io.github.rajnish.sur.ui
 
+import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -8,6 +9,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
@@ -105,8 +108,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -459,70 +464,138 @@ private fun LibraryTab(
                 }
             } else {
                 item {
+                    val context = LocalContext.current
+                    val heroBitmap = remember(context) {
+                        runCatching {
+                            context.assets.open("images/sur_hero_bg.webp").use { stream ->
+                                BitmapFactory.decodeStream(stream)?.asImageBitmap()
+                            }
+                        }.getOrNull()
+                    }
                     Surface(
-                        shape = RoundedCornerShape(22.dp),
-                        color = Color(0xFF151520),
+                        shape = RoundedCornerShape(if (heroBitmap != null) 24.dp else 22.dp),
+                        color = if (heroBitmap != null) Color(0xFF12121B) else Color(0xFF151520),
                         contentColor = Color(0xFFF3F2F8),
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        border = if (heroBitmap != null) BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)) else null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(22.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(56.dp)
-                                    .clip(CircleShape)
-                                    .background(accent.copy(alpha = 0.18f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    Icons.Rounded.MusicNote,
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            if (heroBitmap != null) {
+                                Image(
+                                    bitmap = heroBitmap,
                                     contentDescription = null,
-                                    tint = accent,
-                                    modifier = Modifier.size(28.dp),
+                                    contentScale = ContentScale.FillWidth,
+                                    alignment = Alignment.TopCenter,
+                                    modifier = Modifier.matchParentSize(),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .background(
+                                            Brush.verticalGradient(
+                                                0.00f to Color.Transparent,
+                                                0.46f to Color(0x140C0C14),
+                                                0.62f to Color(0xBD0C0C14),
+                                                0.78f to Color(0xF50C0C14),
+                                                1.00f to Color(0xFF0C0C14),
+                                            ),
+                                        ),
                                 )
                             }
-                            Text(
-                                text = "Listen Without Clutter",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                textAlign = TextAlign.Center,
-                            )
-                            Text(
-                                text = "Play local music or search & save best-quality audio with cover art to Music/Sur",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Button(
-                                    onClick = onOpenSearch,
-                                    modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = accent,
-                                        contentColor = Color(0xFF0A0A0F),
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        start = if (heroBitmap != null) 18.dp else 22.dp,
+                                        end = if (heroBitmap != null) 18.dp else 22.dp,
+                                        top = if (heroBitmap != null) 160.dp else 22.dp,
+                                        bottom = if (heroBitmap != null) 16.dp else 22.dp,
                                     ),
-                                ) {
-                                    Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Search Online", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(if (heroBitmap != null) 8.dp else 10.dp),
+                            ) {
+                                if (heroBitmap == null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(CircleShape)
+                                            .background(accent.copy(alpha = 0.18f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.MusicNote,
+                                            contentDescription = null,
+                                            tint = accent,
+                                            modifier = Modifier.size(28.dp),
+                                        )
+                                    }
                                 }
-                                FilledTonalButton(
-                                    onClick = onPickFiles,
-                                    modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                Text(
+                                    text = "Listen Without Clutter",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Text(
+                                    text = "Play local music or search & save best-quality audio with cover art to Music/Sur",
+                                    style = if (heroBitmap != null) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+                                    color = if (heroBitmap != null) Color(0xFFE0DDEA) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = 18.sp,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Open Files", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                    Button(
+                                        onClick = onOpenSearch,
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = accent,
+                                            contentColor = Color(0xFF0A0A0F),
+                                        ),
+                                    ) {
+                                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(17.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            text = "Search Online",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    FilledTonalButton(
+                                        onClick = onPickFiles,
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                        colors = if (heroBitmap != null) {
+                                            ButtonDefaults.filledTonalButtonColors(
+                                                containerColor = Color(0xCC1B1B29),
+                                                contentColor = Color.White,
+                                            )
+                                        } else {
+                                            ButtonDefaults.filledTonalButtonColors()
+                                        },
+                                        border = if (heroBitmap != null) BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)) else null,
+                                    ) {
+                                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            text = "Open Files",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
