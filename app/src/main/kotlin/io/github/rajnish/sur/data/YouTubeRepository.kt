@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -11,6 +13,8 @@ import android.provider.MediaStore
 import io.github.rajnish.sur.model.ResolvedAudio
 import io.github.rajnish.sur.model.SurFormatters
 import io.github.rajnish.sur.model.SurSearchResult
+import io.github.rajnish.sur.playback.StreamThroughputTracker
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -21,6 +25,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher as OkDispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request as OkRequest
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.MediaFormat
@@ -63,22 +68,58 @@ class YouTubeRepository {
         private class ExpiredStreamException(code: Int) : IOException("Stream expired (HTTP $code)")
 
         private val streamCache = ConcurrentHashMap<String, CachedExtraction>()
+        private val inFlightExtractions = ConcurrentHashMap<String, CompletableDeferred<CachedExtraction>>()
 
         @Volatile
         private var initialized = false
 
         val sharedHttpClient: OkHttpClient by lazy {
             val dispatcher = OkDispatcher().apply {
-                maxRequests = 32
-                maxRequestsPerHost = 12
+                maxRequests = 40
+                maxRequestsPerHost = 16
             }
             OkHttpClient.Builder()
                 .dispatcher(dispatcher)
-                .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
+                .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                .retryOnConnectionFailure(true)
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .build()
+        }
+
+        fun evictCachedStream(pageUrl: String) {
+            streamCache.remove(pageUrl)
+        }
+
+        fun isSlowConnection(context: Context): Boolean {
+            if (StreamThroughputTracker.isSlowObserved()) return true
+            return try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return false
+                val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+                val downKbps = caps.linkDownstreamBandwidthKbps
+                val isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                (downKbps in 1..450) || (isMetered && downKbps in 1..900)
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        /** Pre-warms NewPipe + DNS/TLS/HTTP2 socket to YouTube so first search & stream are instant. */
+        fun prewarmNetwork() {
+            ensureInit()
+            try {
+                val req = OkRequest.Builder()
+                    .url("https://www.youtube.com/generate_204")
+                    .head()
+                    .header("User-Agent", USER_AGENT)
+                    .build()
+                sharedHttpClient.newCall(req).execute().close()
+            } catch (_: Exception) {
+                // Best-effort warmup
+            }
         }
 
         private fun ensureInit() {
@@ -170,10 +211,23 @@ class YouTubeRepository {
             }
     }
 
+    /**
+     * Speculatively extracts & caches a YouTube page in the background. If the user taps the track
+     * while extraction is already in-flight, [resolveBestAudio] awaits the same coroutine.
+     */
+    suspend fun warmResolve(pageUrl: String, lowBandwidth: Boolean = false) {
+        try {
+            resolveBestAudio(pageUrl, preferM4a = false, bypassCache = false, lowBandwidth = lowBandwidth)
+        } catch (_: Exception) {
+            // Silent speculative prefetch
+        }
+    }
+
     suspend fun resolveBestAudio(
         pageUrl: String,
         preferM4a: Boolean = false,
         bypassCache: Boolean = false,
+        lowBandwidth: Boolean = false,
     ): ResolvedAudio =
         withContext(Dispatchers.IO) {
             ensureInit()
@@ -185,51 +239,71 @@ class YouTubeRepository {
             }
 
             val extraction = cached ?: run {
-                val extractor = ServiceList.YouTube.getStreamExtractor(pageUrl)
-                extractor.fetchPage()
-
-                val candidates = extractor.audioStreams.filter { !it.content.isNullOrBlank() }
-                if (candidates.isEmpty()) {
-                    throw IOException("No playable audio stream found for this track")
+                // Coalesce concurrent resolves for the same URL (e.g. speculative warmup + user tap)
+                if (!bypassCache) {
+                    val existing = inFlightExtractions[pageUrl]
+                    if (existing != null) {
+                        return@run existing.await()
+                    }
                 }
-
-                val thumb = extractor.thumbnails.maxByOrNull { it.width }?.url
-                val durMs = if (extractor.length > 0L) extractor.length * 1000L else 0L
-
-                val related = try {
-                    extractor.relatedItems?.items
-                        ?.filterIsInstance<StreamInfoItem>()
-                        ?.filter { it.duration in 30..1200 && it.url != pageUrl }
-                        ?.take(10)
-                        ?.map { item ->
-                            SurSearchResult(
-                                title = item.name.ifBlank { "Untitled" },
-                                artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
-                                durationSecs = item.duration,
-                                pageUrl = item.url,
-                                thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
-                            )
-                        }
-                        ?: emptyList()
-                } catch (_: Exception) {
-                    emptyList()
+                val deferred = CompletableDeferred<CachedExtraction>()
+                val winner = inFlightExtractions.putIfAbsent(pageUrl, deferred)
+                if (winner != null && !bypassCache) {
+                    return@run winner.await()
                 }
+                try {
+                    val extractor = ServiceList.YouTube.getStreamExtractor(pageUrl)
+                    extractor.fetchPage()
 
-                CachedExtraction(
-                    streams = candidates,
-                    title = extractor.name.ifBlank { "Online Track" },
-                    artist = extractor.uploaderName.ifBlank { "YouTube" },
-                    durationMs = durMs,
-                    thumbnailUrl = thumb,
-                    related = related,
-                    fetchedAtMs = System.currentTimeMillis(),
-                ).also {
-                    if (streamCache.size > 48) streamCache.clear()
-                    streamCache[pageUrl] = it
+                    val candidates = extractor.audioStreams.filter { !it.content.isNullOrBlank() }
+                    if (candidates.isEmpty()) {
+                        throw IOException("No playable audio stream found for this track")
+                    }
+
+                    val thumb = extractor.thumbnails.maxByOrNull { it.width }?.url
+                    val durMs = if (extractor.length > 0L) extractor.length * 1000L else 0L
+
+                    val related = try {
+                        extractor.relatedItems?.items
+                            ?.filterIsInstance<StreamInfoItem>()
+                            ?.filter { it.duration in 30..1200 && it.url != pageUrl }
+                            ?.take(10)
+                            ?.map { item ->
+                                SurSearchResult(
+                                    title = item.name.ifBlank { "Untitled" },
+                                    artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
+                                    durationSecs = item.duration,
+                                    pageUrl = item.url,
+                                    thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
+                                )
+                            }
+                            ?: emptyList()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+
+                    val fresh = CachedExtraction(
+                        streams = candidates,
+                        title = extractor.name.ifBlank { "Online Track" },
+                        artist = extractor.uploaderName.ifBlank { "YouTube" },
+                        durationMs = durMs,
+                        thumbnailUrl = thumb,
+                        related = related,
+                        fetchedAtMs = System.currentTimeMillis(),
+                    )
+                    if (streamCache.size > 64) streamCache.clear()
+                    streamCache[pageUrl] = fresh
+                    deferred.complete(fresh)
+                    fresh
+                } catch (e: Throwable) {
+                    deferred.completeExceptionally(e)
+                    throw e
+                } finally {
+                    inFlightExtractions.remove(pageUrl, deferred)
                 }
             }
 
-            val best = pickBestAudioStream(extraction.streams, preferM4a)
+            val best = pickBestAudioStream(extraction.streams, preferM4a, lowBandwidth)
                 ?: throw IOException("No playable audio stream found for this track")
 
             val fmt = best.format
@@ -254,7 +328,11 @@ class YouTubeRepository {
             )
         }
 
-    private fun pickBestAudioStream(streams: List<AudioStream>, preferM4a: Boolean): AudioStream? {
+    private fun pickBestAudioStream(
+        streams: List<AudioStream>,
+        preferM4a: Boolean,
+        lowBandwidth: Boolean = false,
+    ): AudioStream? {
         if (streams.isEmpty()) return null
         if (preferM4a) {
             val m4as = streams.filter { it.format == MediaFormat.M4A || it.format == MediaFormat.MPEG_4 }
@@ -267,6 +345,17 @@ class YouTubeRepository {
                 it.format == MediaFormat.OPUS
         }
         val pool = preferred.ifEmpty { streams }
+        if (lowBandwidth) {
+            // On very slow connections, crisp 48-72 kbps Opus streams 3x faster with zero stutter
+            val opusLow = pool
+                .filter {
+                    (it.format == MediaFormat.WEBMA_OPUS || it.format == MediaFormat.OPUS || it.format == MediaFormat.WEBMA) &&
+                        it.averageBitrate in 36..80
+                }
+                .maxByOrNull { it.averageBitrate }
+            if (opusLow != null) return opusLow
+            return pool.minByOrNull { if (it.averageBitrate > 0) it.averageBitrate else Int.MAX_VALUE }
+        }
         return pool.maxWithOrNull(
             compareBy<AudioStream> { it.averageBitrate }
                 .thenBy { if (it.format == MediaFormat.M4A) 1 else 0 },

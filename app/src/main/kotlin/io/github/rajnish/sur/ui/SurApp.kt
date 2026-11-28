@@ -4,10 +4,21 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -16,6 +27,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -108,6 +120,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -187,7 +200,17 @@ fun SurApp(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 Column(modifier = Modifier.background(Color(0xFF0E0E15))) {
-                    AnimatedVisibility(visible = state.currentTrack != null) {
+                    AnimatedVisibility(
+                        visible = state.currentTrack != null,
+                        enter = slideInVertically(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioLowBouncy,
+                                stiffness = Spring.StiffnessMediumLow,
+                            ),
+                            initialOffsetY = { it },
+                        ) + fadeIn(tween(180)),
+                        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(tween(150)),
+                    ) {
                         state.currentTrack?.let { track ->
                             MiniPlayerBar(
                                 track = track,
@@ -240,50 +263,58 @@ fun SurApp(
                     )
                     .padding(innerPadding),
             ) {
-                when (selectedTab) {
-                    0 -> LibraryTab(
-                        state = state,
-                        accent = accent,
-                        onPlayTracks = { list, idx ->
-                            viewModel.playQueue(list, idx)
-                            showNowPlaying = true
-                        },
-                        onPlayHistory = { item ->
-                            viewModel.playHistoryItem(item)
-                            showNowPlaying = true
-                        },
-                        onOpenSearch = { selectedTab = 1 },
-                        onPickFiles = onPickFiles,
-                        onRefresh = viewModel::refreshLibrary,
-                        onRequestAudioPermission = onRequestAudioPermission,
-                    )
+                AnimatedContent(
+                    targetState = selectedTab,
+                    transitionSpec = {
+                        fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                    },
+                    label = "tab_content",
+                ) { tab ->
+                    when (tab) {
+                        0 -> LibraryTab(
+                            state = state,
+                            accent = accent,
+                            onPlayTracks = { list, idx ->
+                                viewModel.playQueue(list, idx)
+                                showNowPlaying = true
+                            },
+                            onPlayHistory = { item ->
+                                viewModel.playHistoryItem(item)
+                                showNowPlaying = true
+                            },
+                            onOpenSearch = { selectedTab = 1 },
+                            onPickFiles = onPickFiles,
+                            onRefresh = viewModel::refreshLibrary,
+                            onRequestAudioPermission = onRequestAudioPermission,
+                        )
 
-                    1 -> SearchTab(
-                        state = state,
-                        accent = accent,
-                        onQueryChange = viewModel::onSearchQueryChanged,
-                        onSearch = { viewModel.runOnlineSearch() },
-                        onPlay = { res ->
-                            viewModel.playSearchResult(res)
-                            showNowPlaying = true
-                        },
-                        onAddQueue = viewModel::addSearchResultToQueue,
-                        onDownload = { res -> viewModel.downloadOnline(res.pageUrl, res.title) },
-                    )
+                        1 -> SearchTab(
+                            state = state,
+                            accent = accent,
+                            onQueryChange = viewModel::onSearchQueryChanged,
+                            onSearch = { viewModel.runOnlineSearch() },
+                            onPlay = { res ->
+                                viewModel.playSearchResult(res)
+                                showNowPlaying = true
+                            },
+                            onAddQueue = viewModel::addSearchResultToQueue,
+                            onDownload = { res -> viewModel.downloadOnline(res.pageUrl, res.title) },
+                        )
 
-                    2 -> HistoryTab(
-                        state = state,
-                        accent = accent,
-                        onPlayHistory = { item ->
-                            viewModel.playHistoryItem(item)
-                            showNowPlaying = true
-                        },
-                        onPlayDownloaded = { list, idx ->
-                            viewModel.playQueue(list, idx)
-                            showNowPlaying = true
-                        },
-                        onClearHistory = viewModel::clearHistory,
-                    )
+                        2 -> HistoryTab(
+                            state = state,
+                            accent = accent,
+                            onPlayHistory = { item ->
+                                viewModel.playHistoryItem(item)
+                                showNowPlaying = true
+                            },
+                            onPlayDownloaded = { list, idx ->
+                                viewModel.playQueue(list, idx)
+                                showNowPlaying = true
+                            },
+                            onClearHistory = viewModel::clearHistory,
+                        )
+                    }
                 }
             }
         }
@@ -619,6 +650,7 @@ private fun LibraryTab(
                     TrackRow(
                         track = track,
                         isActive = state.currentTrack?.id == track.id,
+                        isPlaying = state.isPlaying,
                         accent = accent,
                         onClick = { onPlayTracks(state.downloadedTracks, idx) },
                     )
@@ -651,6 +683,7 @@ private fun LibraryTab(
                         TrackRow(
                             track = track,
                             isActive = state.currentTrack?.id == track.id,
+                        isPlaying = state.isPlaying,
                             accent = accent,
                             onClick = { onPlayTracks(state.deviceTracks, idx) },
                         )
@@ -712,6 +745,7 @@ private fun LibraryTab(
                     TrackRow(
                         track = track,
                         isActive = state.currentTrack?.id == track.id,
+                        isPlaying = state.isPlaying,
                         accent = accent,
                         onClick = { onPlayTracks(state.deviceTracks, idx) },
                     )
@@ -910,6 +944,7 @@ private fun HistoryTab(
                         TrackRow(
                             track = track,
                             isActive = state.currentTrack?.id == track.id,
+                        isPlaying = state.isPlaying,
                             accent = accent,
                             onClick = { onPlayDownloaded(state.downloadedTracks, idx) },
                         )
@@ -921,11 +956,55 @@ private fun HistoryTab(
 }
 
 @Composable
+private fun LiveEqualizerBars(
+    isPlaying: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    val infinite = rememberInfiniteTransition(label = "eq")
+    val b1 by infinite.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(tween(420), RepeatMode.Reverse),
+        label = "b1",
+    )
+    val b2 by infinite.animateFloat(
+        initialValue = 0.95f,
+        targetValue = 0.28f,
+        animationSpec = infiniteRepeatable(tween(520), RepeatMode.Reverse),
+        label = "b2",
+    )
+    val b3 by infinite.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.88f,
+        animationSpec = infiniteRepeatable(tween(360), RepeatMode.Reverse),
+        label = "b3",
+    )
+    val heights = if (isPlaying) listOf(b1, b2, b3) else listOf(0.32f, 0.50f, 0.28f)
+    Row(
+        modifier = modifier.height(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        heights.forEach { frac ->
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height((16f * frac).dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(accent),
+            )
+        }
+    }
+}
+
+@Composable
 private fun TrackRow(
     track: SurTrack,
     isActive: Boolean,
     accent: Color,
     onClick: () -> Unit,
+    isPlaying: Boolean = true,
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -975,7 +1054,7 @@ private fun TrackRow(
                 )
             }
             if (isActive) {
-                Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+                LiveEqualizerBars(isPlaying = isPlaying, accent = accent)
             }
         }
     }
@@ -1140,7 +1219,8 @@ private fun MiniPlayerBar(
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
 ) {
-    val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val rawProgress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val progress by animateFloatAsState(targetValue = rawProgress, animationSpec = tween(220), label = "mini_prog")
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = tint.copy(alpha = 0.55f),
@@ -1370,76 +1450,98 @@ private fun NowPlayingScreen(
                         onSeek = onSeek,
                     )
                 } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .offset { IntOffset(animatedArtX.roundToInt(), 0) }
-                            .pointerInput(track.id) {
-                                detectHorizontalDragGestures(
-                                    onDragEnd = {
-                                        when {
-                                            artDragPx < -skipThresholdPx -> onNext()
-                                            artDragPx > skipThresholdPx -> onPrev()
-                                        }
-                                        artDragPx = 0f
-                                    },
-                                    onDragCancel = { artDragPx = 0f },
-                                    onHorizontalDrag = { _, dragAmount ->
-                                        artDragPx = (artDragPx + dragAmount).coerceIn(-180f, 180f)
-                                    },
+                    val coverBreathScale by animateFloatAsState(
+                        targetValue = if (state.isPlaying) 1.0f else 0.94f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                            stiffness = Spring.StiffnessLow,
+                        ),
+                        label = "cover_breath",
+                    )
+                    AnimatedContent(
+                        targetState = track,
+                        contentKey = { it.id },
+                        transitionSpec = {
+                            (fadeIn(tween(220)) + scaleIn(initialScale = 0.94f, animationSpec = tween(220))) togetherWith
+                                (fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)))
+                        },
+                        label = "cover_track_swap",
+                    ) { shownTrack ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = coverBreathScale
+                                    scaleY = coverBreathScale
+                                }
+                                .offset { IntOffset(animatedArtX.roundToInt(), 0) }
+                                .pointerInput(shownTrack.id) {
+                                    detectHorizontalDragGestures(
+                                        onDragEnd = {
+                                            when {
+                                                artDragPx < -skipThresholdPx -> onNext()
+                                                artDragPx > skipThresholdPx -> onPrev()
+                                            }
+                                            artDragPx = 0f
+                                        },
+                                        onDragCancel = { artDragPx = 0f },
+                                        onHorizontalDrag = { _, dragAmount ->
+                                            artDragPx = (artDragPx + dragAmount).coerceIn(-180f, 180f)
+                                        },
+                                    )
+                                }
+                                .shadow(24.dp, RoundedCornerShape(24.dp))
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(Color(0xFF191926)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val context = LocalContext.current
+                            val fallbackHero = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
+                            if (fallbackHero != null) {
+                                Image(
+                                    bitmap = fallbackHero,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    alignment = Alignment.TopCenter,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                DefaultVinylArt(
+                                    seed = "${shownTrack.title}|${shownTrack.artist}",
+                                    modifier = Modifier.fillMaxSize(),
                                 )
                             }
-                            .shadow(24.dp, RoundedCornerShape(24.dp))
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(Color(0xFF191926)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        val context = LocalContext.current
-                        val fallbackHero = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
-                        if (fallbackHero != null) {
-                            Image(
-                                bitmap = fallbackHero,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                alignment = Alignment.TopCenter,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        } else {
-                            DefaultVinylArt(
-                                seed = "${track.title}|${track.artist}",
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                        if (!track.artworkUri.isNullOrBlank()) {
-                            AsyncImage(
-                                model = track.artworkUri,
-                                contentDescription = track.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                        if (state.isLoadingTrack) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.35f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                CircularProgressIndicator(color = accent)
+                            if (!shownTrack.artworkUri.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = shownTrack.artworkUri,
+                                    contentDescription = shownTrack.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
                             }
-                        }
-                        if (track.isOnline && track.pageUrl != null) {
-                            Surface(
-                                shape = CircleShape,
-                                color = Color.Black.copy(alpha = 0.68f),
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(12.dp)
-                                    .clip(CircleShape)
-                                    .clickable(enabled = dlProgress == null && !isSaved, onClick = onSaveOffline),
-                            ) {
-                                Box(modifier = Modifier.padding(10.dp), contentAlignment = Alignment.Center) {
-                                    DownloadStatusIcon(progress = dlProgress, isSaved = isSaved, accent = accent)
+                            if (state.isLoadingTrack) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color.Black.copy(alpha = 0.35f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(color = accent)
+                                }
+                            }
+                            if (shownTrack.isOnline && shownTrack.pageUrl != null) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.Black.copy(alpha = 0.68f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(12.dp)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = dlProgress == null && !isSaved, onClick = onSaveOffline),
+                                ) {
+                                    Box(modifier = Modifier.padding(10.dp), contentAlignment = Alignment.Center) {
+                                        DownloadStatusIcon(progress = dlProgress, isSaved = isSaved, accent = accent)
+                                    }
                                 }
                             }
                         }
@@ -1524,13 +1626,27 @@ private fun NowPlayingScreen(
                     } else {
                         0f
                     }
+                    val bufferedFrac = if (state.durationMs > 0L) {
+                        (state.bufferedPositionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(4.dp)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(Color.White.copy(alpha = 0.18f)),
+                            .background(Color.White.copy(alpha = 0.14f)),
                     ) {
+                        if (bufferedFrac > frac) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(bufferedFrac)
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color.White.copy(alpha = 0.24f)),
+                            )
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(frac)
@@ -1580,21 +1696,48 @@ private fun NowPlayingScreen(
                 IconButton(onClick = onPrev, modifier = Modifier.size(52.dp)) {
                     Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(34.dp))
                 }
+                val playInteraction = remember { MutableInteractionSource() }
+                val playPressed by playInteraction.collectIsPressedAsState()
+                val playScale by animateFloatAsState(
+                    targetValue = if (playPressed) 0.90f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                    label = "play_press_scale",
+                )
                 Surface(
                     shape = CircleShape,
                     color = accent,
                     modifier = Modifier
                         .size(68.dp)
+                        .graphicsLayer {
+                            scaleX = playScale
+                            scaleY = playScale
+                        }
                         .clip(CircleShape)
-                        .clickable(onClick = onPlayPause),
+                        .clickable(
+                            interactionSource = playInteraction,
+                            indication = null,
+                            onClick = onPlayPause,
+                        ),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (state.isPlaying) "Pause" else "Play",
-                            tint = Color(0xFF0A0A0F),
-                            modifier = Modifier.size(36.dp),
-                        )
+                        AnimatedContent(
+                            targetState = state.isPlaying,
+                            transitionSpec = {
+                                (fadeIn(tween(130)) + scaleIn(initialScale = 0.78f, animationSpec = tween(130))) togetherWith
+                                    (fadeOut(tween(100)) + scaleOut(targetScale = 0.78f, animationSpec = tween(100)))
+                            },
+                            label = "play_pause_icon",
+                        ) { playing ->
+                            Icon(
+                                if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (playing) "Pause" else "Play",
+                                tint = Color(0xFF0A0A0F),
+                                modifier = Modifier.size(36.dp),
+                            )
+                        }
                     }
                 }
                 IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {

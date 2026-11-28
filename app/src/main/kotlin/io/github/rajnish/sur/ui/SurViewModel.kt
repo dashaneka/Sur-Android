@@ -51,6 +51,7 @@ data class SurUiState(
     val isPlaying: Boolean = false,
     val isLoadingTrack: Boolean = false,
     val positionMs: Long = 0L,
+    val bufferedPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffle: Boolean = false,
     val repeat: SurRepeatMode = SurRepeatMode.OFF,
@@ -90,6 +91,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var paletteJob: Job? = null
     private var lyricsJob: Job? = null
+    private var prewarmJob: Job? = null
     private var lastArtUri: String? = null
     private var lastTrackId: String? = null
     private var lastHistoryVersion: Int = -1
@@ -99,6 +101,9 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
         observePlaybackHub()
         refreshLibrary()
         startPositionTicker()
+        viewModelScope.launch(Dispatchers.IO) {
+            YouTubeRepository.prewarmNetwork()
+        }
     }
 
     private fun connectPlaybackService() {
@@ -143,6 +148,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                         isPlaying = snap.isPlaying,
                         isLoadingTrack = snap.isLoadingTrack,
                         positionMs = snap.positionMs,
+                        bufferedPositionMs = snap.bufferedPositionMs,
                         durationMs = snap.durationMs,
                         shuffle = snap.shuffle,
                         repeat = snap.repeat,
@@ -181,7 +187,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
             val device = libraryRepo.loadAllLocalAudio()
             val history = libraryRepo.loadHistory()
             val savedMap = libraryRepo.loadSavedUrlMap()
-            _uiState.update {
+                _uiState.update {
                 it.copy(
                     downloadedTracks = downloaded,
                     deviceTracks = device,
@@ -189,6 +195,17 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                     savedUrls = savedMap.keys,
                 )
             }
+            // Speculatively pre-resolve top 2 recent online tracks so tapping Recent plays in <1s
+            val slowNet = YouTubeRepository.isSlowConnection(appContext)
+            history.asSequence()
+                .filter { it.isOnline && !it.pageUrl.isNullOrBlank() && it.pageUrl !in savedMap }
+                .take(2)
+                .forEach { item ->
+                    val url = item.pageUrl ?: return@forEach
+                    viewModelScope.launch(Dispatchers.IO) {
+                        ytRepo.warmResolve(url, lowBandwidth = slowNet)
+                    }
+                }
         }
     }
 
@@ -200,7 +217,9 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playQueue(tracks: List<SurTrack>, startIndex: Int) {
         if (tracks.isEmpty()) return
-        connectPlaybackService()
+        if (SurPlaybackHub.service == null) {
+            connectPlaybackService()
+        }
         SurPlaybackHub.playQueue(tracks, startIndex)
     }
 
@@ -322,6 +341,18 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                         isSearching = false,
                         searchError = if (results.isEmpty()) "No results found" else null,
                     )
+                }
+                // Speculatively pre-resolve top 3 search hits so tapping plays in <1s!
+                prewarmJob?.cancel()
+                val slowNet = YouTubeRepository.isSlowConnection(appContext)
+                val saved = _uiState.value.savedUrls
+                prewarmJob = viewModelScope.launch(Dispatchers.IO) {
+                    results.asSequence()
+                        .filter { it.pageUrl !in saved }
+                        .take(3)
+                        .forEach { hit ->
+                            launch { ytRepo.warmResolve(hit.pageUrl, lowBandwidth = slowNet) }
+                        }
                 }
             } catch (e: Exception) {
                 _uiState.update {

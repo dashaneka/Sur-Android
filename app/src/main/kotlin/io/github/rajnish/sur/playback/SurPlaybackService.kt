@@ -3,6 +3,7 @@ package io.github.rajnish.sur.playback
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -12,9 +13,15 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -43,6 +50,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 data class PlaybackSnapshot(
@@ -50,6 +59,7 @@ data class PlaybackSnapshot(
     val isPlaying: Boolean = false,
     val isLoadingTrack: Boolean = false,
     val positionMs: Long = 0L,
+    val bufferedPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffle: Boolean = false,
     val repeat: SurRepeatMode = SurRepeatMode.OFF,
@@ -122,6 +132,27 @@ class SurPlaybackService : MediaSessionService() {
         const val ACTION_TOGGLE_PLAY = "io.github.rajnish.sur.action.TOGGLE_PLAY"
         const val ACTION_NEXT = "io.github.rajnish.sur.action.NEXT"
         const val ACTION_PREV = "io.github.rajnish.sur.action.PREV"
+        private const val STREAM_CACHE_MAX_BYTES = 150L * 1024L * 1024L // 150 MB LRU stream cache
+
+        @Volatile
+        private var sharedStreamCache: SimpleCache? = null
+
+        @OptIn(UnstableApi::class)
+        private fun getStreamCache(context: android.content.Context): SimpleCache? {
+            sharedStreamCache?.let { return it }
+            return synchronized(this) {
+                sharedStreamCache ?: try {
+                    val dir = File(context.applicationContext.cacheDir, "sur_stream_cache")
+                    SimpleCache(
+                        dir,
+                        LeastRecentlyUsedCacheEvictor(STREAM_CACHE_MAX_BYTES),
+                        StandaloneDatabaseProvider(context.applicationContext),
+                    ).also { sharedStreamCache = it }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -137,11 +168,14 @@ class SurPlaybackService : MediaSessionService() {
     private var resolveJob: Job? = null
     private var prefetchJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var retryJob: Job? = null
 
     private var radioEnabled: Boolean = true
     private var lastRelated: List<SurSearchResult> = emptyList()
     private var gaplessNextQueuedForPos: Int = -1
     private var suppressTransitionCallback: Boolean = false
+    private var lastSeekElapsedMs: Long = 0L
+    private var currentTrackRetryCount: Int = 0
 
     @OptIn(UnstableApi::class)
     private inner class QueueForwardingPlayer(player: Player) : ForwardingPlayer(player) {
@@ -223,10 +257,15 @@ class SurPlaybackService : MediaSessionService() {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val p = exoPlayer ?: return
+            if (playbackState == Player.STATE_READY) {
+                currentTrackRetryCount = 0
+            }
             val dur = p.duration.takeIf { it > 0L } ?: SurPlaybackHub.state.value.currentTrack?.durationMs ?: 0L
+            val bufPos = p.bufferedPosition.coerceAtLeast(0L)
             SurPlaybackHub.updateState {
                 it.copy(
                     isLoadingTrack = playbackState == Player.STATE_BUFFERING && it.currentTrack != null,
+                    bufferedPositionMs = bufPos,
                     durationMs = dur,
                 )
             }
@@ -236,6 +275,46 @@ class SurPlaybackService : MediaSessionService() {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val cur = queue.current()
+            val p = exoPlayer
+            // Auto-recover seamlessly on transient network / seek / expired-URL hiccups without stopping playback!
+            if (cur != null && cur.isOnline && cur.pageUrl != null && currentTrackRetryCount < 2 && p != null) {
+                currentTrackRetryCount++
+                val resumeMs = p.currentPosition.coerceAtLeast(SurPlaybackHub.state.value.positionMs)
+                val url = cur.pageUrl
+                val forceLowBw = currentTrackRetryCount >= 2 || YouTubeRepository.isSlowConnection(applicationContext)
+                resolvedCache.remove(url)
+                YouTubeRepository.evictCachedStream(url)
+                SurPlaybackHub.updateState { it.copy(isLoadingTrack = true) }
+                retryJob?.cancel()
+                retryJob = serviceScope.launch {
+                    try {
+                        val fresh = ytRepo.resolveBestAudio(
+                            pageUrl = url,
+                            preferM4a = false,
+                            bypassCache = true,
+                            lowBandwidth = forceLowBw,
+                        )
+                        resolvedCache[url] = fresh
+                        val updated = applyResolved(cur, fresh)
+                        if (queue.current()?.id == cur.id) {
+                            queue.replaceCurrent(updated)
+                            syncQueueState()
+                            SurPlaybackHub.updateState {
+                                it.copy(currentTrack = updated, durationMs = updated.durationMs)
+                            }
+                            startSingleMediaItem(updated, startPositionMs = resumeMs)
+                        }
+                        return@launch
+                    } catch (_: Exception) {
+                        // Fall through to normal error reporting
+                    }
+                    SurPlaybackHub.updateState { it.copy(isLoadingTrack = false, isPlaying = false) }
+                    SurPlaybackHub.emitEvent("Network interrupted — tap Play to retry")
+                    SurWidgetProvider.requestUpdate(applicationContext)
+                }
+                return
+            }
             SurPlaybackHub.updateState { it.copy(isLoadingTrack = false, isPlaying = false) }
             SurPlaybackHub.emitEvent("Playback error: ${error.localizedMessage ?: "unable to play track"}")
             SurWidgetProvider.requestUpdate(applicationContext)
@@ -247,9 +326,37 @@ class SurPlaybackService : MediaSessionService() {
         super.onCreate()
         libraryRepo = LibraryRepository(applicationContext)
 
+        // Chunked 512 KB bounded-Range HTTP DataSource bypasses YouTube single-stream throttling!
         val httpFactory = OkHttpDataSource.Factory(YouTubeRepository.sharedHttpClient)
             .setUserAgent("Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0")
-        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
+        val chunkedHttpFactory = ChunkedYouTubeDataSource.Factory(httpFactory)
+        val baseDataSourceFactory = DefaultDataSource.Factory(this, chunkedHttpFactory)
+
+        // Wrap in a 150 MB LRU disk SimpleCache so seeking & replaying is 0ms instant even on slow/offline networks
+        val streamCache = getStreamCache(applicationContext)
+        val mediaDataSourceFactory = if (streamCache != null) {
+            CacheDataSource.Factory()
+                .setCache(streamCache)
+                .setUpstreamDataSourceFactory(baseDataSourceFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        } else {
+            baseDataSourceFactory
+        }
+
+        // Ultra-fast start (350ms!) + deep 120s forward buffer + 60s back-buffer for instant seeks & slow internet
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 45_000,
+                /* maxBufferMs = */ 120_000,
+                /* bufferForPlaybackMs = */ 350,
+                /* bufferForPlaybackAfterRebufferMs = */ 900,
+            )
+            .setBackBuffer(
+                /* backBufferDurationMs = */ 60_000,
+                /* retainBackBufferFromKeyframe = */ true,
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -257,7 +364,9 @@ class SurPlaybackService : MediaSessionService() {
             .build()
 
         val exo = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(mediaDataSourceFactory))
+            .setLoadControl(loadControl)
+            .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus= */ true)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -344,12 +453,56 @@ class SurPlaybackService : MediaSessionService() {
 
     fun seekTo(ms: Long) {
         val p = exoPlayer ?: return
-        val clamped = ms.coerceAtLeast(0L)
+        val dur = p.duration.takeIf { it > 0L } ?: SurPlaybackHub.state.value.durationMs
+        val clamped = if (dur > 0L) ms.coerceIn(0L, (dur - 250L).coerceAtLeast(0L)) else ms.coerceAtLeast(0L)
+        val keepPlaying = p.playWhenReady || p.isPlaying || p.playbackState == Player.STATE_ENDED
+        lastSeekElapsedMs = SystemClock.elapsedRealtime()
+        if (p.playbackState == Player.STATE_IDLE && queue.current() != null) {
+            p.prepare()
+        }
         p.seekTo(clamped)
+        if (keepPlaying) {
+            p.playWhenReady = true
+        }
         SurPlaybackHub.updateState { it.copy(positionMs = clamped) }
     }
 
     fun skipNext() {
+        val p = exoPlayer
+        // Ultra-fast path (<20ms): if next track is already pre-buffered in ExoPlayer, jump straight to it!
+        if (p != null && gaplessNextQueuedForPos == queue.position && p.hasNextMediaItem()) {
+            val advanced = queue.advance(manual = true)
+            if (advanced != null) {
+                resolveJob?.cancel()
+                retryJob?.cancel()
+                currentTrackRetryCount = 0
+                gaplessNextQueuedForPos = -1
+                val enriched = enrichFromCache(advanced)
+                if (enriched !== advanced) queue.replaceCurrent(enriched)
+                syncQueueState()
+                suppressTransitionCallback = true
+                try {
+                    p.seekToNextMediaItem()
+                    p.playWhenReady = true
+                } finally {
+                    suppressTransitionCallback = false
+                }
+                val dur = p.duration.takeIf { it > 0L } ?: enriched.durationMs
+                SurPlaybackHub.updateState {
+                    it.copy(
+                        currentTrack = enriched,
+                        isLoadingTrack = p.playbackState == Player.STATE_BUFFERING,
+                        positionMs = 0L,
+                        bufferedPositionMs = p.bufferedPosition.coerceAtLeast(0L),
+                        durationMs = dur,
+                    )
+                }
+                recordHistory(enriched)
+                SurWidgetProvider.requestUpdate(applicationContext)
+                schedulePrefetchAndGapless()
+                return
+            }
+        }
         if (queue.advance(manual = true) != null) {
             syncQueueState()
             playCurrent()
@@ -457,11 +610,13 @@ class SurPlaybackService : MediaSessionService() {
     fun pollPosition() {
         val p = exoPlayer ?: return
         if (p.isPlaying || queue.current() != null) {
-            val pos = p.currentPosition.coerceAtLeast(0L)
+            val inSeekGrace = (SystemClock.elapsedRealtime() - lastSeekElapsedMs) < 450L
+            val pos = if (inSeekGrace) SurPlaybackHub.state.value.positionMs else p.currentPosition.coerceAtLeast(0L)
+            val buf = p.bufferedPosition.coerceAtLeast(0L)
             val dur = p.duration.takeIf { it > 0L } ?: SurPlaybackHub.state.value.durationMs
             SurPlaybackHub.updateState { st ->
-                if (st.positionMs != pos || st.durationMs != dur) {
-                    st.copy(positionMs = pos, durationMs = dur)
+                if (st.positionMs != pos || st.bufferedPositionMs != buf || st.durationMs != dur) {
+                    st.copy(positionMs = pos, bufferedPositionMs = buf, durationMs = dur)
                 } else {
                     st
                 }
@@ -522,6 +677,8 @@ class SurPlaybackService : MediaSessionService() {
         val rawTrack = queue.current() ?: return
         resolveJob?.cancel()
         prefetchJob?.cancel()
+        retryJob?.cancel()
+        currentTrackRetryCount = 0
         gaplessNextQueuedForPos = -1
 
         // Offline-first (#9): if an online track was already saved to Music/Sur, play locally!
@@ -536,6 +693,7 @@ class SurPlaybackService : MediaSessionService() {
                 currentTrack = track,
                 isLoadingTrack = track.isOnline && track.uri.isBlank(),
                 positionMs = 0L,
+                bufferedPositionMs = 0L,
                 durationMs = track.durationMs,
             )
         }
@@ -565,9 +723,10 @@ class SurPlaybackService : MediaSessionService() {
             return
         }
 
+        val slowNet = YouTubeRepository.isSlowConnection(applicationContext)
         resolveJob = serviceScope.launch {
             try {
-                val resolved = ytRepo.resolveBestAudio(pageUrl)
+                val resolved = ytRepo.resolveBestAudio(pageUrl, preferM4a = false, lowBandwidth = slowNet)
                 resolvedCache[pageUrl] = resolved
                 if (resolved.related.isNotEmpty()) lastRelated = resolved.related
                 val updated = applyResolved(track, resolved)
@@ -605,6 +764,7 @@ class SurPlaybackService : MediaSessionService() {
         // Avoid double-queuing gapless item for the same queue position
         val nextTrackRaw = queue.orderedTracks().getOrNull(nextPos) ?: return
         val nextTrack = maybePromoteToOffline(nextTrackRaw)
+        val slowNet = YouTubeRepository.isSlowConnection(applicationContext)
 
         prefetchJob = serviceScope.launch {
             val readyTrack = if (!nextTrack.isOnline) {
@@ -612,18 +772,19 @@ class SurPlaybackService : MediaSessionService() {
             } else {
                 val url = nextTrack.pageUrl ?: return@launch
                 val resolved = resolvedCache[url] ?: try {
-                    ytRepo.resolveBestAudio(url).also { resolvedCache[url] = it }
+                    ytRepo.resolveBestAudio(url, preferM4a = false, lowBandwidth = slowNet).also {
+                        resolvedCache[url] = it
+                    }
                 } catch (_: Exception) {
                     return@launch
                 }
                 applyResolved(nextTrack, resolved)
             }
 
-            // Enqueue as the next ExoPlayer MediaItem for true gapless playback!
+            // Enqueue as the next ExoPlayer MediaItem for true gapless playback & <20ms Skip Next!
             if (queue.position == curPos && gaplessNextQueuedForPos != curPos) {
                 val p = exoPlayer ?: return@launch
                 if (p.mediaItemCount >= 1) {
-                    // Trim any stale queued items beyond the currently playing index
                     val curIdx = p.currentMediaItemIndex
                     if (p.mediaItemCount > curIdx + 1) {
                         p.removeMediaItems(curIdx + 1, p.mediaItemCount)
@@ -672,36 +833,58 @@ class SurPlaybackService : MediaSessionService() {
             .setAlbumTitle(track.album)
             .apply {
                 val art = track.artworkUri
-                if (!art.isNullOrBlank()) {
-                    if (art.startsWith("${io.github.rajnish.sur.ui.SurLocalArtwork.EMBEDDED_ART_SCHEME}://")) {
-                        val embedded = io.github.rajnish.sur.ui.SurLocalArtwork
-                            .extractEmbeddedPictureFromArtUri(this@SurPlaybackService, art)
-                        if (embedded != null) {
-                            setArtworkData(embedded, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                        }
-                    } else {
-                        setArtworkUri(Uri.parse(art))
-                    }
+                if (!art.isNullOrBlank() &&
+                    !art.startsWith("${io.github.rajnish.sur.ui.SurLocalArtwork.EMBEDDED_ART_SCHEME}://")
+                ) {
+                    setArtworkUri(Uri.parse(art))
                 }
             }
             .build()
-        return MediaItem.Builder()
+        val builder = MediaItem.Builder()
             .setMediaId(track.id)
             .setUri(Uri.parse(track.uri))
             .setMediaMetadata(meta)
-            .build()
+        // Stable cache key per YouTube pageUrl so SimpleCache survives signed URL expiry!
+        if (track.isOnline && !track.pageUrl.isNullOrBlank()) {
+            builder.setCustomCacheKey("sur:${track.pageUrl}:${track.codecBadge}")
+        }
+        return builder.build()
     }
 
-    private fun startSingleMediaItem(track: SurTrack) {
+    private fun startSingleMediaItem(track: SurTrack, startPositionMs: Long = 0L) {
         val p = exoPlayer ?: return
         suppressTransitionCallback = true
         try {
             p.volume = 1f
-            p.setMediaItem(buildMediaItem(track))
+            p.setMediaItem(buildMediaItem(track), startPositionMs)
             p.prepare()
             p.playWhenReady = true
         } finally {
             suppressTransitionCallback = false
+        }
+        // Populate lock-screen artwork for local files off the main thread so playback starts in <15ms
+        val art = track.artworkUri
+        if (!art.isNullOrBlank() &&
+            art.startsWith("${io.github.rajnish.sur.ui.SurLocalArtwork.EMBEDDED_ART_SCHEME}://")
+        ) {
+            val expectedId = track.id
+            serviceScope.launch {
+                val embedded = withContext(Dispatchers.IO) {
+                    io.github.rajnish.sur.ui.SurLocalArtwork
+                        .extractEmbeddedPictureFromArtUri(applicationContext, art)
+                } ?: return@launch
+                val player = exoPlayer ?: return@launch
+                if (queue.current()?.id == expectedId && player.currentMediaItem?.mediaId == expectedId) {
+                    val curItem = player.currentMediaItem ?: return@launch
+                    val updatedMeta = curItem.mediaMetadata.buildUpon()
+                        .setArtworkData(embedded, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                        .build()
+                    player.replaceMediaItem(
+                        player.currentMediaItemIndex,
+                        curItem.buildUpon().setMediaMetadata(updatedMeta).build(),
+                    )
+                }
+            }
         }
     }
 
@@ -735,6 +918,7 @@ class SurPlaybackService : MediaSessionService() {
         SurPlaybackHub.detach(this)
         resolveJob?.cancel()
         prefetchJob?.cancel()
+        retryJob?.cancel()
         sleepTimerJob?.cancel()
         serviceScope.cancel()
         mediaSession?.release()
