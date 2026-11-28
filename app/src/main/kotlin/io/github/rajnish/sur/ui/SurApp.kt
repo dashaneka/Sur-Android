@@ -384,6 +384,8 @@ private fun LibraryTab(
     onRequestAudioPermission: () -> Unit,
 ) {
     var filter by rememberSaveable { mutableIntStateOf(0) }
+    val context = LocalContext.current
+    val heroBitmap = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -430,7 +432,9 @@ private fun LibraryTab(
         }
 
         if (filter == 0) {
-            if (state.downloadedTracks.isNotEmpty()) {
+            val hasDownloads = state.downloadedTracks.isNotEmpty()
+
+            if (hasDownloads && heroBitmap == null) {
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
@@ -455,18 +459,9 @@ private fun LibraryTab(
                         }
                     }
                 }
-                itemsIndexed(state.downloadedTracks, key = { _, t -> t.id }) { idx, track ->
-                    TrackRow(
-                        track = track,
-                        isActive = state.currentTrack?.id == track.id,
-                        accent = accent,
-                        onClick = { onPlayTracks(state.downloadedTracks, idx) },
-                    )
-                }
             } else {
                 item {
-                    val context = LocalContext.current
-                    val heroBitmap = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
+                    val count = state.downloadedTracks.size
                     Surface(
                         shape = RoundedCornerShape(if (heroBitmap != null) 24.dp else 22.dp),
                         color = if (heroBitmap != null) Color(0xFF12121B) else Color(0xFF151520),
@@ -540,7 +535,11 @@ private fun LibraryTab(
                                     textAlign = TextAlign.Center,
                                 )
                                 Text(
-                                    text = "Play local music or search & save best-quality audio with cover art to Music/Sur",
+                                    text = if (hasDownloads) {
+                                        "$count offline ${if (count == 1) "track" else "tracks"} · Saved in Music/Sur"
+                                    } else {
+                                        "Play local music or search & save best-quality audio with cover art to Music/Sur"
+                                    },
                                     style = if (heroBitmap != null) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                                     color = if (heroBitmap != null) Color(0xFFE0DDEA) else MaterialTheme.colorScheme.onSurfaceVariant,
                                     textAlign = TextAlign.Center,
@@ -552,7 +551,9 @@ private fun LibraryTab(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Button(
-                                        onClick = onOpenSearch,
+                                        onClick = {
+                                            if (hasDownloads) onPlayTracks(state.downloadedTracks, 0) else onOpenSearch()
+                                        },
                                         modifier = Modifier.weight(1f),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                                         colors = ButtonDefaults.buttonColors(
@@ -560,10 +561,14 @@ private fun LibraryTab(
                                             contentColor = Color(0xFF0A0A0F),
                                         ),
                                     ) {
-                                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(17.dp))
+                                        Icon(
+                                            if (hasDownloads) Icons.Rounded.PlayArrow else Icons.Rounded.Search,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(17.dp),
+                                        )
                                         Spacer(Modifier.width(5.dp))
                                         Text(
-                                            text = "Search Online",
+                                            text = if (hasDownloads) "Play All" else "Search Online",
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
@@ -572,7 +577,9 @@ private fun LibraryTab(
                                         )
                                     }
                                     FilledTonalButton(
-                                        onClick = onPickFiles,
+                                        onClick = {
+                                            if (hasDownloads) onPlayTracks(state.downloadedTracks.shuffled(), 0) else onPickFiles()
+                                        },
                                         modifier = Modifier.weight(1f),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                                         colors = if (heroBitmap != null) {
@@ -585,10 +592,14 @@ private fun LibraryTab(
                                         },
                                         border = if (heroBitmap != null) BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)) else null,
                                     ) {
-                                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                                        Icon(
+                                            if (hasDownloads) Icons.Rounded.Shuffle else Icons.Rounded.FolderOpen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(17.dp),
+                                        )
                                         Spacer(Modifier.width(5.dp))
                                         Text(
-                                            text = "Open Files",
+                                            text = if (hasDownloads) "Shuffle" else "Open Files",
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
@@ -601,6 +612,18 @@ private fun LibraryTab(
                         }
                     }
                 }
+            }
+
+            if (hasDownloads) {
+                itemsIndexed(state.downloadedTracks, key = { _, t -> t.id }) { idx, track ->
+                    TrackRow(
+                        track = track,
+                        isActive = state.currentTrack?.id == track.id,
+                        accent = accent,
+                        onClick = { onPlayTracks(state.downloadedTracks, idx) },
+                    )
+                }
+            } else {
 
                 if (state.historyItems.isNotEmpty()) {
                     item {
