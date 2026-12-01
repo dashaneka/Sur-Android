@@ -356,9 +356,12 @@ class YouTubeRepository {
             if (opusLow != null) return opusLow
             return pool.minByOrNull { if (it.averageBitrate > 0) it.averageBitrate else Int.MAX_VALUE }
         }
+        // For streaming, Opus (128-160 kbps) delivers cleaner stereo imaging & highs than AAC at equal bitrate
         return pool.maxWithOrNull(
-            compareBy<AudioStream> { it.averageBitrate }
-                .thenBy { if (it.format == MediaFormat.M4A) 1 else 0 },
+            compareBy<AudioStream> {
+                val isOpus = it.format == MediaFormat.WEBMA_OPUS || it.format == MediaFormat.OPUS
+                it.averageBitrate + if (isOpus) 16 else 0
+            }.thenBy { if (it.format == MediaFormat.WEBMA_OPUS || it.format == MediaFormat.OPUS) 1 else 0 },
         )
     }
 

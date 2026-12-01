@@ -64,6 +64,7 @@ data class PlaybackSnapshot(
     val shuffle: Boolean = false,
     val repeat: SurRepeatMode = SurRepeatMode.OFF,
     val radioEnabled: Boolean = true,
+    val soundProfile: SurSoundProfile = SurSoundProfile.STUDIO,
     val sleepTimer: SleepTimerState = SleepTimerState(),
     val queue: List<SurTrack> = emptyList(),
     val queuePosition: Int = -1,
@@ -121,6 +122,7 @@ object SurPlaybackHub {
     fun toggleShuffle(): Boolean = service?.toggleShuffle() ?: false
     fun cycleRepeat(): SurRepeatMode = service?.cycleRepeat() ?: SurRepeatMode.OFF
     fun toggleRadio(): Boolean = service?.toggleRadio() ?: true
+    fun cycleSoundProfile(): SurSoundProfile = service?.cycleSoundProfile() ?: SurSoundProfile.STUDIO
     fun setSleepTimerMinutes(minutes: Int) { service?.setSleepTimerMinutes(minutes) }
     fun setSleepTimerEndOfTrack() { service?.setSleepTimerEndOfTrack() }
     fun cancelSleepTimer() { service?.cancelSleepTimer() }
@@ -160,6 +162,7 @@ class SurPlaybackService : MediaSessionService() {
     private val ytRepo = YouTubeRepository()
     private val resolvedCache = ConcurrentHashMap<String, ResolvedAudio>()
     private lateinit var libraryRepo: LibraryRepository
+    private lateinit var audioEnhancer: SurAudioEnhancer
 
     private var exoPlayer: ExoPlayer? = null
     private var sessionPlayer: QueueForwardingPlayer? = null
@@ -217,6 +220,12 @@ class SurPlaybackService : MediaSessionService() {
     }
 
     private val playerListener = object : Player.Listener {
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            if (::audioEnhancer.isInitialized) {
+                audioEnhancer.attachToSession(audioSessionId)
+            }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             SurPlaybackHub.updateState { it.copy(isPlaying = isPlaying) }
             SurWidgetProvider.requestUpdate(applicationContext)
@@ -325,6 +334,8 @@ class SurPlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         libraryRepo = LibraryRepository(applicationContext)
+        audioEnhancer = SurAudioEnhancer(applicationContext)
+        SurPlaybackHub.updateState { it.copy(soundProfile = audioEnhancer.profile) }
 
         // Chunked 512 KB bounded-Range HTTP DataSource bypasses YouTube single-stream throttling!
         val httpFactory = OkHttpDataSource.Factory(YouTubeRepository.sharedHttpClient)
@@ -372,6 +383,7 @@ class SurPlaybackService : MediaSessionService() {
             .build()
         exo.addListener(playerListener)
         exoPlayer = exo
+        audioEnhancer.attachToSession(exo.audioSessionId)
 
         val forwarding = QueueForwardingPlayer(exo)
         sessionPlayer = forwarding
@@ -550,6 +562,14 @@ class SurPlaybackService : MediaSessionService() {
         SurPlaybackHub.emitEvent(if (radioEnabled) "Auto-Radio on" else "Auto-Radio off")
         if (radioEnabled) schedulePrefetchAndGapless()
         return radioEnabled
+    }
+
+    fun cycleSoundProfile(): SurSoundProfile {
+        val next = audioEnhancer.cycleProfile()
+        exoPlayer?.let { audioEnhancer.attachToSession(it.audioSessionId) }
+        SurPlaybackHub.updateState { it.copy(soundProfile = next) }
+        SurPlaybackHub.emitEvent("Sound: ${next.label}")
+        return next
     }
 
     /* ── Sleep Timer (#2) ───────────────────────────────────────────────── */
@@ -923,6 +943,7 @@ class SurPlaybackService : MediaSessionService() {
         serviceScope.cancel()
         mediaSession?.release()
         mediaSession = null
+        if (::audioEnhancer.isInitialized) audioEnhancer.release()
         exoPlayer?.removeListener(playerListener)
         exoPlayer?.release()
         exoPlayer = null

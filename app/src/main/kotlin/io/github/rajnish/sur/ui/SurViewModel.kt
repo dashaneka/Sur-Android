@@ -28,6 +28,7 @@ import io.github.rajnish.sur.model.SurSearchResult
 import io.github.rajnish.sur.model.SurTrack
 import io.github.rajnish.sur.playback.SurPlaybackHub
 import io.github.rajnish.sur.playback.SurPlaybackService
+import io.github.rajnish.sur.playback.SurSoundProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -56,6 +57,7 @@ data class SurUiState(
     val shuffle: Boolean = false,
     val repeat: SurRepeatMode = SurRepeatMode.OFF,
     val radioEnabled: Boolean = true,
+    val soundProfile: SurSoundProfile = SurSoundProfile.STUDIO,
     val sleepTimer: SleepTimerState = SleepTimerState(),
     val queue: List<SurTrack> = emptyList(),
     val queuePosition: Int = -1,
@@ -153,6 +155,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                         shuffle = snap.shuffle,
                         repeat = snap.repeat,
                         radioEnabled = snap.radioEnabled,
+                        soundProfile = snap.soundProfile,
                         sleepTimer = snap.sleepTimer,
                         queue = snap.queue,
                         queuePosition = snap.queuePosition,
@@ -285,6 +288,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     fun skipNext() { SurPlaybackHub.skipNext() }
     fun skipPrevious() { SurPlaybackHub.skipPrevious() }
     fun toggleRadio() { SurPlaybackHub.toggleRadio() }
+    fun cycleSoundProfile() { SurPlaybackHub.cycleSoundProfile() }
     fun setSleepTimerMinutes(minutes: Int) { SurPlaybackHub.setSleepTimerMinutes(minutes) }
     fun setSleepTimerEndOfTrack() { SurPlaybackHub.setSleepTimerEndOfTrack() }
     fun cancelSleepTimer() { SurPlaybackHub.cancelSleepTimer() }

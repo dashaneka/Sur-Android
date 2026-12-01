@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
@@ -20,6 +21,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
@@ -117,9 +119,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -143,8 +150,11 @@ import io.github.rajnish.sur.model.SurHistoryItem
 import io.github.rajnish.sur.model.SurRepeatMode
 import io.github.rajnish.sur.model.SurSearchResult
 import io.github.rajnish.sur.model.SurTrack
+import io.github.rajnish.sur.playback.SurSoundProfile
 import kotlinx.coroutines.flow.collectLatest
+import kotlin.math.PI
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -276,11 +286,9 @@ fun SurApp(
                             accent = accent,
                             onPlayTracks = { list, idx ->
                                 viewModel.playQueue(list, idx)
-                                showNowPlaying = true
                             },
                             onPlayHistory = { item ->
                                 viewModel.playHistoryItem(item)
-                                showNowPlaying = true
                             },
                             onOpenSearch = { selectedTab = 1 },
                             onPickFiles = onPickFiles,
@@ -295,7 +303,6 @@ fun SurApp(
                             onSearch = { viewModel.runOnlineSearch() },
                             onPlay = { res ->
                                 viewModel.playSearchResult(res)
-                                showNowPlaying = true
                             },
                             onAddQueue = viewModel::addSearchResultToQueue,
                             onDownload = { res -> viewModel.downloadOnline(res.pageUrl, res.title) },
@@ -306,11 +313,9 @@ fun SurApp(
                             accent = accent,
                             onPlayHistory = { item ->
                                 viewModel.playHistoryItem(item)
-                                showNowPlaying = true
                             },
                             onPlayDownloaded = { list, idx ->
                                 viewModel.playQueue(list, idx)
-                                showNowPlaying = true
                             },
                             onClearHistory = viewModel::clearHistory,
                         )
@@ -345,6 +350,7 @@ fun SurApp(
                     onCycleRepeat = viewModel::cycleRepeat,
                     onOpenQueue = { showQueueSheet = true },
                     onOpenSleepTimer = { showSleepSheet = true },
+                    onCycleSoundProfile = viewModel::cycleSoundProfile,
                     onSaveOffline = {
                         track.pageUrl?.let { url -> viewModel.downloadOnline(url, track.title) }
                     },
@@ -1307,6 +1313,7 @@ private fun NowPlayingScreen(
     onCycleRepeat: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenSleepTimer: () -> Unit,
+    onCycleSoundProfile: () -> Unit,
     onSaveOffline: () -> Unit,
 ) {
     var isDraggingSeek by remember { mutableStateOf(false) }
@@ -1410,7 +1417,21 @@ private fun NowPlayingScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = accent,
                         )
+                    } else if (state.soundProfile != SurSoundProfile.OFF) {
+                        Text(
+                            text = state.soundProfile.label.uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            letterSpacing = 0.8.sp,
+                            color = accent.copy(alpha = 0.85f),
+                        )
                     }
+                }
+                IconButton(onClick = onCycleSoundProfile) {
+                    Icon(
+                        Icons.Rounded.GraphicEq,
+                        contentDescription = "Sound: ${state.soundProfile.label}",
+                        tint = if (state.soundProfile != SurSoundProfile.OFF) accent else Color.White.copy(alpha = 0.5f),
+                    )
                 }
                 IconButton(onClick = onOpenSleepTimer) {
                     Icon(
@@ -1596,7 +1617,29 @@ private fun NowPlayingScreen(
 
             Spacer(Modifier.height(18.dp))
 
-            // Sleek slim seek slider + time readouts
+            // One UI 8 / Material 3 Expressive animated wavy timeline + time readouts
+            val waveInfinite = rememberInfiniteTransition(label = "wave_seek")
+            val wavePhase by waveInfinite.animateFloat(
+                initialValue = 0f,
+                targetValue = (2.0 * PI).toFloat(),
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1150, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "wave_phase",
+            )
+            val density = LocalDensity.current
+            val waveAmpPx by animateFloatAsState(
+                targetValue = if (state.isPlaying && !isDraggingSeek) with(density) { 4.2.dp.toPx() } else 0f,
+                animationSpec = tween(durationMillis = 320),
+                label = "wave_amp",
+            )
+            val thumbHeightDp by animateFloatAsState(
+                targetValue = if (isDraggingSeek) 22f else 17f,
+                animationSpec = tween(durationMillis = 140),
+                label = "thumb_h",
+            )
+
             Slider(
                 value = sliderValue,
                 onValueChange = {
@@ -1613,8 +1656,9 @@ private fun NowPlayingScreen(
                 thumb = {
                     Box(
                         modifier = Modifier
-                            .size(14.dp)
-                            .clip(CircleShape)
+                            .width(4.5.dp)
+                            .height(thumbHeightDp.dp)
+                            .clip(RoundedCornerShape(999.dp))
                             .background(accent),
                     )
                 },
@@ -1631,29 +1675,79 @@ private fun NowPlayingScreen(
                     } else {
                         0f
                     }
-                    Box(
+                    Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color.White.copy(alpha = 0.14f)),
+                            .height(22.dp),
                     ) {
-                        if (bufferedFrac > frac) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(bufferedFrac)
-                                    .height(4.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(Color.White.copy(alpha = 0.24f)),
+                        val cy = size.height / 2f
+                        val activeX = size.width * frac
+                        val bufferedX = size.width * bufferedFrac
+                        val baseStroke = 3.2.dp.toPx()
+                        val waveStroke = 3.6.dp.toPx()
+                        val wavelengthPx = 28.dp.toPx()
+                        val taperPx = 14.dp.toPx()
+
+                        // Unplayed straight track ahead of thumb
+                        if (activeX < size.width) {
+                            drawLine(
+                                color = Color.White.copy(alpha = 0.14f),
+                                start = Offset(activeX, cy),
+                                end = Offset(size.width, cy),
+                                strokeWidth = baseStroke,
+                                cap = StrokeCap.Round,
                             )
                         }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(frac)
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(accent),
-                        )
+                        // Buffered-ahead indicator
+                        if (bufferedX > activeX) {
+                            drawLine(
+                                color = Color.White.copy(alpha = 0.28f),
+                                start = Offset(activeX, cy),
+                                end = Offset(bufferedX, cy),
+                                strokeWidth = baseStroke,
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                        // Animated wavy squiggle on played portion
+                        if (activeX > 1f) {
+                            if (waveAmpPx <= 0.15f) {
+                                drawLine(
+                                    color = accent,
+                                    start = Offset(0f, cy),
+                                    end = Offset(activeX, cy),
+                                    strokeWidth = waveStroke,
+                                    cap = StrokeCap.Round,
+                                )
+                            } else {
+                                val path = Path()
+                                val twoPiOverLambda = (2.0 * PI).toFloat() / wavelengthPx
+                                val step = 2.5f
+                                var x = 0f
+                                var started = false
+                                while (x <= activeX) {
+                                    val edgeTaper = ((activeX - x) / taperPx).coerceIn(0f, 1f)
+                                    val startTaper = (x / (taperPx * 0.6f)).coerceIn(0f, 1f)
+                                    val y = cy + waveAmpPx * edgeTaper * startTaper * sin(x * twoPiOverLambda - wavePhase)
+                                    if (!started) {
+                                        path.moveTo(x, y)
+                                        started = true
+                                    } else {
+                                        path.lineTo(x, y)
+                                    }
+                                    x += step
+                                }
+                                path.lineTo(activeX, cy)
+                                drawPath(
+                                    path = path,
+                                    color = accent,
+                                    style = Stroke(
+                                        width = waveStroke,
+                                        cap = StrokeCap.Round,
+                                        join = StrokeJoin.Round,
+                                    ),
+                                )
+                            }
+                        }
                     }
                 },
                 colors = SliderDefaults.colors(
