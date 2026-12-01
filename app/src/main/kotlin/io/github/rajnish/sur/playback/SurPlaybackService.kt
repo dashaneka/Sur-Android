@@ -1,6 +1,7 @@
 package io.github.rajnish.sur.playback
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
@@ -22,8 +23,11 @@ import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.session.MediaSession
@@ -68,6 +72,8 @@ data class PlaybackSnapshot(
     val repeat: SurRepeatMode = SurRepeatMode.OFF,
     val radioEnabled: Boolean = true,
     val soundProfile: SurSoundProfile = SurSoundProfile.STUDIO,
+    val crossfadeSecs: Int = 0,
+    val skipSilence: Boolean = false,
     val sleepTimer: SleepTimerState = SleepTimerState(),
     val queue: List<SurTrack> = emptyList(),
     val queuePosition: Int = -1,
@@ -77,6 +83,10 @@ data class PlaybackSnapshot(
 object SurPlaybackHub {
     private val _state = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = _state.asStateFlow()
+
+    // Dedicated high-frequency PCM bass/beat energy flow (0f..1f) so only the liquid wave Canvas recomposes!
+    private val _audioEnergy = MutableStateFlow(0f)
+    val audioEnergy: StateFlow<Float> = _audioEnergy.asStateFlow()
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val events: SharedFlow<String> = _events.asSharedFlow()
@@ -103,6 +113,10 @@ object SurPlaybackHub {
         _state.update(transform)
     }
 
+    internal fun updateAudioEnergy(level: Float) {
+        _audioEnergy.value = level
+    }
+
     internal fun emitEvent(msg: String) {
         _events.tryEmit(msg)
     }
@@ -117,15 +131,21 @@ object SurPlaybackHub {
     }
 
     fun appendTrack(track: SurTrack): Boolean = service?.appendTrack(track) ?: false
+    fun insertPlayNext(track: SurTrack): Boolean = service?.insertPlayNext(track) ?: false
+    fun moveQueueItem(from: Int, to: Int): Boolean = service?.moveQueueItem(from, to) ?: false
+    fun removeQueueItem(index: Int): Boolean = service?.removeQueueItem(index) ?: false
     fun jumpTo(index: Int) { service?.jumpTo(index) }
     fun togglePlayPause() { service?.togglePlayPause() }
     fun seekTo(ms: Long) { service?.seekTo(ms) }
+    fun seekBy(deltaMs: Long) { service?.seekBy(deltaMs) }
     fun skipNext() { service?.skipNext() }
     fun skipPrevious() { service?.skipPrevious() }
     fun toggleShuffle(): Boolean = service?.toggleShuffle() ?: false
     fun cycleRepeat(): SurRepeatMode = service?.cycleRepeat() ?: SurRepeatMode.OFF
     fun toggleRadio(): Boolean = service?.toggleRadio() ?: true
     fun cycleSoundProfile(): SurSoundProfile = service?.cycleSoundProfile() ?: SurSoundProfile.STUDIO
+    fun cycleCrossfade(): Int = service?.cycleCrossfade() ?: 0
+    fun toggleSkipSilence(): Boolean = service?.toggleSkipSilence() ?: false
     fun setSleepTimerMinutes(minutes: Int) { service?.setSleepTimerMinutes(minutes) }
     fun setSleepTimerEndOfTrack() { service?.setSleepTimerEndOfTrack() }
     fun cancelSleepTimer() { service?.cancelSleepTimer() }
@@ -177,13 +197,22 @@ class SurPlaybackService : MediaSessionService() {
     private var sleepTimerJob: Job? = null
     private var retryJob: Job? = null
     private var fullTrackCacheJob: Job? = null
+    private var volumeFadeJob: Job? = null
+    private var bufferingIndicatorJob: Job? = null
 
     private var radioEnabled: Boolean = true
+    private var crossfadeSecs: Int = 0
+    private var skipSilence: Boolean = false
+    private var isInitialTrackLoad: Boolean = false
     private var lastRelated: List<SurSearchResult> = emptyList()
     private var gaplessNextQueuedForPos: Int = -1
     private var suppressTransitionCallback: Boolean = false
     private var lastSeekElapsedMs: Long = 0L
     private var currentTrackRetryCount: Int = 0
+
+    private val playbackPrefs by lazy {
+        applicationContext.getSharedPreferences("sur_playback_prefs", Context.MODE_PRIVATE)
+    }
 
     @OptIn(UnstableApi::class)
     private inner class QueueForwardingPlayer(player: Player) : ForwardingPlayer(player) {
@@ -232,6 +261,15 @@ class SurPlaybackService : MediaSessionService() {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val p = exoPlayer
+            val inSeekGrace = (SystemClock.elapsedRealtime() - lastSeekElapsedMs) < 480L
+            // Prevent transient play/pause UI & cover-art flicker while jumping inside a playing track
+            if (!isPlaying && inSeekGrace && p != null && p.playWhenReady) {
+                return
+            }
+            if (!isPlaying) {
+                SurPlaybackHub.updateAudioEnergy(0f)
+            }
             SurPlaybackHub.updateState { it.copy(isPlaying = isPlaying) }
             SurWidgetProvider.requestUpdate(applicationContext)
         }
@@ -262,6 +300,11 @@ class SurPlaybackService : MediaSessionService() {
                             durationMs = dur,
                         )
                     }
+                    if (crossfadeSecs > 0) {
+                        fadeVolumeTo(target = 1f, durationMs = (crossfadeSecs * 450L).coerceIn(400L, 2000L))
+                    } else {
+                        exoPlayer?.volume = 1f
+                    }
                     recordHistory(enriched)
                     SurWidgetProvider.requestUpdate(applicationContext)
                     schedulePrefetchAndGapless()
@@ -273,15 +316,38 @@ class SurPlaybackService : MediaSessionService() {
             val p = exoPlayer ?: return
             if (playbackState == Player.STATE_READY) {
                 currentTrackRetryCount = 0
+                isInitialTrackLoad = false
+                bufferingIndicatorJob?.cancel()
             }
             val dur = p.duration.takeIf { it > 0L } ?: SurPlaybackHub.state.value.currentTrack?.durationMs ?: 0L
             val bufPos = p.bufferedPosition.coerceAtLeast(0L)
-            SurPlaybackHub.updateState {
-                it.copy(
-                    isLoadingTrack = playbackState == Player.STATE_BUFFERING && it.currentTrack != null,
-                    bufferedPositionMs = bufPos,
-                    durationMs = dur,
-                )
+            if (playbackState == Player.STATE_BUFFERING && SurPlaybackHub.state.value.currentTrack != null) {
+                if (isInitialTrackLoad) {
+                    SurPlaybackHub.updateState {
+                        it.copy(isLoadingTrack = true, bufferedPositionMs = bufPos, durationMs = dur)
+                    }
+                } else {
+                    // Debounce seek buffering so <450ms seeks NEVER flicker a spinner/dark overlay on cover art!
+                    bufferingIndicatorJob?.cancel()
+                    bufferingIndicatorJob = serviceScope.launch {
+                        delay(450L)
+                        if (exoPlayer?.playbackState == Player.STATE_BUFFERING) {
+                            SurPlaybackHub.updateState { it.copy(isLoadingTrack = true) }
+                        }
+                    }
+                    SurPlaybackHub.updateState {
+                        it.copy(bufferedPositionMs = bufPos, durationMs = dur)
+                    }
+                }
+            } else {
+                bufferingIndicatorJob?.cancel()
+                SurPlaybackHub.updateState {
+                    it.copy(
+                        isLoadingTrack = false,
+                        bufferedPositionMs = bufPos,
+                        durationMs = dur,
+                    )
+                }
             }
             if (playbackState == Player.STATE_ENDED) {
                 onTrackEnded()
@@ -340,7 +406,15 @@ class SurPlaybackService : MediaSessionService() {
         super.onCreate()
         libraryRepo = LibraryRepository(applicationContext)
         audioEnhancer = SurAudioEnhancer(applicationContext)
-        SurPlaybackHub.updateState { it.copy(soundProfile = audioEnhancer.profile) }
+        crossfadeSecs = playbackPrefs.getInt("crossfade_secs", 0).coerceIn(0, 6)
+        skipSilence = playbackPrefs.getBoolean("skip_silence", false)
+        SurPlaybackHub.updateState {
+            it.copy(
+                soundProfile = audioEnhancer.profile,
+                crossfadeSecs = crossfadeSecs,
+                skipSilence = skipSilence,
+            )
+        }
 
         // Chunked 512 KB bounded-Range HTTP DataSource bypasses YouTube single-stream throttling!
         val httpFactory = OkHttpDataSource.Factory(YouTubeRepository.sharedHttpClient)
@@ -384,13 +458,31 @@ class SurPlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        val exo = ExoPlayer.Builder(this)
+        val audioLevelProcessor = SurAudioLevelProcessor { energy ->
+            SurPlaybackHub.updateAudioEnergy(energy)
+        }
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(audioLevelProcessor))
+                    .build()
+            }
+        }
+
+        val exo = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(mediaDataSourceFactory, extractorsFactory))
             .setLoadControl(loadControl)
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus= */ true)
             .setHandleAudioBecomingNoisy(true)
             .build()
+        exo.skipSilenceEnabled = skipSilence
         exo.addListener(playerListener)
         exoPlayer = exo
         audioEnhancer.attachToSession(exo.audioSessionId)
@@ -453,6 +545,35 @@ class SurPlaybackService : MediaSessionService() {
         return wasEmpty
     }
 
+    fun insertPlayNext(track: SurTrack): Boolean {
+        val wasEmpty = queue.isEmpty()
+        queue.insertNext(track)
+        gaplessNextQueuedForPos = -1
+        syncQueueState()
+        if (wasEmpty) {
+            playCurrent()
+        } else {
+            schedulePrefetchAndGapless()
+        }
+        return wasEmpty
+    }
+
+    fun moveQueueItem(from: Int, to: Int): Boolean {
+        if (!queue.move(from, to)) return false
+        gaplessNextQueuedForPos = -1
+        syncQueueState()
+        schedulePrefetchAndGapless()
+        return true
+    }
+
+    fun removeQueueItem(index: Int): Boolean {
+        if (!queue.removeAt(index)) return false
+        gaplessNextQueuedForPos = -1
+        syncQueueState()
+        schedulePrefetchAndGapless()
+        return true
+    }
+
     fun jumpTo(index: Int) {
         if (queue.jumpTo(index) != null) {
             syncQueueState()
@@ -460,16 +581,45 @@ class SurPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun fadeVolumeTo(target: Float, durationMs: Long, onDone: (() -> Unit)? = null) {
+        val p = exoPlayer ?: return
+        volumeFadeJob?.cancel()
+        val startVol = p.volume
+        if (durationMs <= 0L) {
+            p.volume = target
+            onDone?.invoke()
+            return
+        }
+        volumeFadeJob = serviceScope.launch {
+            val steps = (durationMs / 16L).coerceIn(3L, 40L).toInt()
+            val stepDelay = durationMs / steps
+            for (i in 1..steps) {
+                val frac = i.toFloat() / steps.toFloat()
+                p.volume = (startVol + (target - startVol) * frac).coerceIn(0f, 1f)
+                delay(stepDelay)
+            }
+            p.volume = target
+            onDone?.invoke()
+        }
+    }
+
     fun togglePlayPause() {
         val p = exoPlayer ?: return
         if (queue.current() == null) return
-        if (p.isPlaying) {
-            p.pause()
+        volumeFadeJob?.cancel()
+        if (p.isPlaying || p.playWhenReady) {
+            // Butter-smooth 140ms fade-out before pausing (zero harsh pop/click!)
+            fadeVolumeTo(target = 0f, durationMs = 140L) {
+                p.pause()
+                p.volume = 1f
+            }
         } else {
             if (p.playbackState == Player.STATE_ENDED) {
                 p.seekTo(0L)
             }
+            p.volume = 0.05f
             p.play()
+            fadeVolumeTo(target = 1f, durationMs = 150L)
         }
     }
 
@@ -487,6 +637,13 @@ class SurPlaybackService : MediaSessionService() {
             p.playWhenReady = true
         }
         SurPlaybackHub.updateState { it.copy(positionMs = clamped) }
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val p = exoPlayer ?: return
+        val inSeekGrace = (SystemClock.elapsedRealtime() - lastSeekElapsedMs) < 550L
+        val base = if (inSeekGrace) SurPlaybackHub.state.value.positionMs else p.currentPosition.coerceAtLeast(0L)
+        seekTo(base + deltaMs)
     }
 
     fun skipNext() {
@@ -582,6 +739,28 @@ class SurPlaybackService : MediaSessionService() {
         return next
     }
 
+    fun cycleCrossfade(): Int {
+        crossfadeSecs = when (crossfadeSecs) {
+            0 -> 2
+            2 -> 4
+            4 -> 6
+            else -> 0
+        }
+        playbackPrefs.edit().putInt("crossfade_secs", crossfadeSecs).apply()
+        SurPlaybackHub.updateState { it.copy(crossfadeSecs = crossfadeSecs) }
+        SurPlaybackHub.emitEvent(if (crossfadeSecs > 0) "Crossfade: ${crossfadeSecs}s" else "Crossfade: Off")
+        return crossfadeSecs
+    }
+
+    fun toggleSkipSilence(): Boolean {
+        skipSilence = !skipSilence
+        playbackPrefs.edit().putBoolean("skip_silence", skipSilence).apply()
+        exoPlayer?.skipSilenceEnabled = skipSilence
+        SurPlaybackHub.updateState { it.copy(skipSilence = skipSilence) }
+        SurPlaybackHub.emitEvent(if (skipSilence) "Skip Silence: On" else "Skip Silence: Off")
+        return skipSilence
+    }
+
     /* ── Sleep Timer (#2) ───────────────────────────────────────────────── */
 
     fun setSleepTimerMinutes(minutes: Int) {
@@ -640,10 +819,23 @@ class SurPlaybackService : MediaSessionService() {
     fun pollPosition() {
         val p = exoPlayer ?: return
         if (p.isPlaying || queue.current() != null) {
-            val inSeekGrace = (SystemClock.elapsedRealtime() - lastSeekElapsedMs) < 450L
+            val inSeekGrace = (SystemClock.elapsedRealtime() - lastSeekElapsedMs) < 480L
             val pos = if (inSeekGrace) SurPlaybackHub.state.value.positionMs else p.currentPosition.coerceAtLeast(0L)
             val buf = p.bufferedPosition.coerceAtLeast(0L)
             val dur = p.duration.takeIf { it > 0L } ?: SurPlaybackHub.state.value.durationMs
+            // Smooth crossfade ramp near end of track when enabled & next track exists
+            if (crossfadeSecs > 0 && p.isPlaying && dur > 12_000L &&
+                volumeFadeJob?.isActive != true && !SurPlaybackHub.state.value.sleepTimer.active &&
+                canAdvanceOrRadio()
+            ) {
+                val fadeWindowMs = crossfadeSecs * 1000L
+                val remaining = (dur - pos).coerceAtLeast(0L)
+                if (remaining in 1L..fadeWindowMs) {
+                    p.volume = (remaining.toFloat() / fadeWindowMs.toFloat()).coerceIn(0.08f, 1f)
+                } else if (pos > fadeWindowMs && p.volume < 0.99f) {
+                    p.volume = 1f
+                }
+            }
             SurPlaybackHub.updateState { st ->
                 if (st.positionMs != pos || st.bufferedPositionMs != buf || st.durationMs != dur) {
                     st.copy(positionMs = pos, bufferedPositionMs = buf, durationMs = dur)
@@ -708,6 +900,9 @@ class SurPlaybackService : MediaSessionService() {
         resolveJob?.cancel()
         prefetchJob?.cancel()
         retryJob?.cancel()
+        bufferingIndicatorJob?.cancel()
+        volumeFadeJob?.cancel()
+        isInitialTrackLoad = true
         currentTrackRetryCount = 0
         gaplessNextQueuedForPos = -1
 
@@ -955,6 +1150,7 @@ class SurPlaybackService : MediaSessionService() {
     private fun recordHistory(track: SurTrack) {
         serviceScope.launch {
             libraryRepo.recordPlayed(track)
+            io.github.rajnish.sur.data.SurCollectionStore(applicationContext).recordPlay(track)
             SurPlaybackHub.updateState { it.copy(historyVersion = it.historyVersion + 1) }
         }
     }
@@ -984,6 +1180,8 @@ class SurPlaybackService : MediaSessionService() {
         prefetchJob?.cancel()
         retryJob?.cancel()
         fullTrackCacheJob?.cancel()
+        volumeFadeJob?.cancel()
+        bufferingIndicatorJob?.cancel()
         sleepTimerJob?.cancel()
         serviceScope.cancel()
         mediaSession?.release()

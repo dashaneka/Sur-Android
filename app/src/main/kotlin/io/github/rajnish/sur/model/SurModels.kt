@@ -57,6 +57,86 @@ data class SurHistoryItem(
     val codecBadge: String = "",
 )
 
+@Serializable
+data class SurSavedTrack(
+    val key: String,
+    val id: String,
+    val title: String,
+    val artist: String = "",
+    val album: String = "",
+    val uri: String = "",
+    val isOnline: Boolean = false,
+    val pageUrl: String? = null,
+    val artworkUri: String? = null,
+    val durationMs: Long = 0L,
+    val codecBadge: String = "",
+    val isDownloaded: Boolean = false,
+) {
+    fun toTrack(): SurTrack = SurTrack(
+        id = id,
+        title = title,
+        artist = artist,
+        album = album,
+        uri = uri,
+        isOnline = isOnline,
+        pageUrl = pageUrl,
+        artworkUri = artworkUri,
+        durationMs = durationMs,
+        codecBadge = codecBadge,
+        isDownloaded = isDownloaded,
+    )
+}
+
+@Serializable
+data class SurPlaylist(
+    val id: String,
+    val name: String,
+    val tracks: List<SurSavedTrack> = emptyList(),
+    val createdAtMs: Long = 0L,
+)
+
+@Serializable
+data class SurPlayStat(
+    val track: SurSavedTrack,
+    val count: Int = 1,
+    val lastPlayedMs: Long = 0L,
+)
+
+@Serializable
+data class SurCollectionsData(
+    val favorites: List<SurSavedTrack> = emptyList(),
+    val playlists: List<SurPlaylist> = emptyList(),
+    val playStats: Map<String, SurPlayStat> = emptyMap(),
+)
+
+data class SurPlaylistImport(
+    val title: String,
+    val uploader: String,
+    val tracks: List<SurSearchResult>,
+)
+
+fun SurTrack.stableKey(): String {
+    val url = pageUrl?.trim()?.lowercase(Locale.US)
+    if (!url.isNullOrBlank()) return "url:$url"
+    if (uri.isNotBlank()) return "uri:${uri.trim()}"
+    return "id:${id.trim()}"
+}
+
+fun SurTrack.toSavedTrack(): SurSavedTrack = SurSavedTrack(
+    key = stableKey(),
+    id = id,
+    title = title,
+    artist = artist,
+    album = album,
+    uri = if (isOnline) "" else uri,
+    isOnline = isOnline,
+    pageUrl = pageUrl,
+    artworkUri = artworkUri,
+    durationMs = durationMs,
+    codecBadge = codecBadge,
+    isDownloaded = isDownloaded,
+)
+
 data class SurSearchResult(
     val title: String,
     val artist: String,
@@ -149,6 +229,20 @@ object SurFormatters {
             t.startsWith("m.youtube.com/") ||
             t.startsWith("music.youtube.com/") ||
             t.startsWith("youtu.be/")
+    }
+
+    fun extractFirstUrl(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val match = Regex("""https?://\S+""").find(raw)
+        if (match != null) return match.value.trimEnd('.', ',', ')', ']', '>', '"', '\'')
+        val trimmed = raw.trim()
+        return if (looksLikeUrl(trimmed)) "https://$trimmed" else null
+    }
+
+    fun looksLikePlaylistUrl(raw: String?): Boolean {
+        val url = extractFirstUrl(raw)?.lowercase(Locale.US) ?: return false
+        return (url.contains("youtube.com/playlist") || url.contains("music.youtube.com/playlist")) &&
+            url.contains("list=")
     }
 
     fun sanitizeFileName(raw: String): String {

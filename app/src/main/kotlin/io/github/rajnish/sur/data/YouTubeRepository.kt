@@ -12,6 +12,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import io.github.rajnish.sur.model.ResolvedAudio
 import io.github.rajnish.sur.model.SurFormatters
+import io.github.rajnish.sur.model.SurPlaylistImport
 import io.github.rajnish.sur.model.SurSearchResult
 import io.github.rajnish.sur.playback.StreamThroughputTracker
 import kotlinx.coroutines.CompletableDeferred
@@ -209,6 +210,53 @@ class YouTubeRepository {
                     thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
                 )
             }
+    }
+
+    /** Extracts a YouTube / YouTube Music playlist URL into tracks (up to 100 tracks). */
+    suspend fun extractPlaylist(playlistUrl: String): SurPlaylistImport = withContext(Dispatchers.IO) {
+        ensureInit()
+        val normalized = SurFormatters.extractFirstUrl(playlistUrl) ?: playlistUrl.trim()
+        val extractor = ServiceList.YouTube.getPlaylistExtractor(normalized)
+        extractor.fetchPage()
+
+        val tracks = mutableListOf<SurSearchResult>()
+        val seen = HashSet<String>()
+        fun collect(items: List<StreamInfoItem>) {
+            for (item in items) {
+                if (tracks.size >= 100) break
+                val url = item.url ?: continue
+                if (seen.add(url)) {
+                    tracks.add(
+                        SurSearchResult(
+                            title = item.name.ifBlank { "Untitled" },
+                            artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
+                            durationSecs = item.duration.coerceAtLeast(0L),
+                            pageUrl = url,
+                            thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
+                        ),
+                    )
+                }
+            }
+        }
+
+        var page = extractor.initialPage
+        collect(page.items.filterIsInstance<StreamInfoItem>())
+        var extraPages = 0
+        while (page.hasNextPage() && tracks.size < 100 && extraPages < 2) {
+            try {
+                page = extractor.getPage(page.nextPage)
+                collect(page.items.filterIsInstance<StreamInfoItem>())
+                extraPages++
+            } catch (_: Exception) {
+                break
+            }
+        }
+
+        SurPlaylistImport(
+            title = extractor.name.ifBlank { "YouTube Playlist" },
+            uploader = extractor.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
+            tracks = tracks,
+        )
     }
 
     /**

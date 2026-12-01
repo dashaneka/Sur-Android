@@ -80,9 +80,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_VIEW) {
-            val uri = intent.data ?: return
-            viewModel.openExternalUris(listOf(uri))
+        when (intent?.action) {
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: return
+                val scheme = uri.scheme?.lowercase()
+                if (scheme == "http" || scheme == "https") {
+                    viewModel.handleSharedUrl(uri.toString())
+                } else {
+                    viewModel.openExternalUris(listOf(uri))
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+                viewModel.handleSharedUrl(shared)
+            }
         }
     }
 

@@ -188,7 +188,7 @@ class SurWidgetProvider : AppWidgetProvider() {
             )
             views.setImageViewResource(
                 R.id.widget_play,
-                if (isPlaying) R.drawable.ic_widget_pause_dark else R.drawable.ic_widget_play_dark,
+                if (isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play,
             )
             if (art != null) {
                 views.setImageViewBitmap(R.id.widget_art, art)

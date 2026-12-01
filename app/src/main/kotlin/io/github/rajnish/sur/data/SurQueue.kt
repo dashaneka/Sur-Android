@@ -51,6 +51,42 @@ class SurQueue(private val random: Random = Random.Default) {
         if (position < 0) position = 0
     }
 
+    fun insertNext(track: SurTrack) {
+        val newIdx = tracks.size
+        tracks.add(track)
+        if (order.isEmpty() || position < 0) {
+            order.add(newIdx)
+            position = 0
+        } else {
+            val insertAt = (position + 1).coerceAtMost(order.size)
+            order.add(insertAt, newIdx)
+        }
+    }
+
+    fun move(fromOrderPos: Int, toOrderPos: Int): Boolean {
+        if (fromOrderPos !in order.indices || toOrderPos !in order.indices || fromOrderPos == toOrderPos) {
+            return false
+        }
+        val moved = order.removeAt(fromOrderPos)
+        order.add(toOrderPos, moved)
+        position = when {
+            position == fromOrderPos -> toOrderPos
+            fromOrderPos < position && toOrderPos >= position -> position - 1
+            fromOrderPos > position && toOrderPos <= position -> position + 1
+            else -> position
+        }
+        return true
+    }
+
+    fun removeAt(orderPos: Int): Boolean {
+        if (orderPos !in order.indices || orderPos == position) return false
+        order.removeAt(orderPos)
+        if (orderPos < position) {
+            position--
+        }
+        return true
+    }
+
     fun replaceCurrent(updated: SurTrack) {
         val idx = order.getOrNull(position) ?: return
         if (idx in tracks.indices) {

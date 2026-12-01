@@ -19,11 +19,21 @@ import coil.request.SuccessResult
 import com.google.common.util.concurrent.ListenableFuture
 import io.github.rajnish.sur.data.LibraryRepository
 import io.github.rajnish.sur.data.LyricsRepository
+import io.github.rajnish.sur.data.SurCollectionStore
+import io.github.rajnish.sur.data.SurNowPlayingHandoff
+import io.github.rajnish.sur.data.SurSyncServer
+import io.github.rajnish.sur.data.SurSyncServerState
 import io.github.rajnish.sur.data.YouTubeRepository
 import io.github.rajnish.sur.model.LyricsResult
 import io.github.rajnish.sur.model.SleepTimerState
+import io.github.rajnish.sur.model.SurCollectionsData
+import io.github.rajnish.sur.model.SurFormatters
 import io.github.rajnish.sur.model.SurHistoryItem
+import io.github.rajnish.sur.model.SurPlayStat
+import io.github.rajnish.sur.model.SurPlaylist
+import io.github.rajnish.sur.model.SurPlaylistImport
 import io.github.rajnish.sur.model.SurRepeatMode
+import io.github.rajnish.sur.model.SurSavedTrack
 import io.github.rajnish.sur.model.SurSearchResult
 import io.github.rajnish.sur.model.SurTrack
 import io.github.rajnish.sur.playback.SurPlaybackHub
@@ -58,6 +68,8 @@ data class SurUiState(
     val repeat: SurRepeatMode = SurRepeatMode.OFF,
     val radioEnabled: Boolean = true,
     val soundProfile: SurSoundProfile = SurSoundProfile.STUDIO,
+    val crossfadeSecs: Int = 0,
+    val skipSilence: Boolean = false,
     val sleepTimer: SleepTimerState = SleepTimerState(),
     val queue: List<SurTrack> = emptyList(),
     val queuePosition: Int = -1,
@@ -66,10 +78,17 @@ data class SurUiState(
     val downloadedTracks: List<SurTrack> = emptyList(),
     val deviceTracks: List<SurTrack> = emptyList(),
     val historyItems: List<SurHistoryItem> = emptyList(),
+    val favorites: List<SurSavedTrack> = emptyList(),
+    val favoriteKeys: Set<String> = emptySet(),
+    val playlists: List<SurPlaylist> = emptyList(),
+    val mostPlayed: List<SurPlayStat> = emptyList(),
     val searchQuery: String = "",
     val searchResults: List<SurSearchResult> = emptyList(),
     val isSearching: Boolean = false,
     val searchError: String? = null,
+    val importedPlaylist: SurPlaylistImport? = null,
+    val isImportingPlaylist: Boolean = false,
+    val syncServerState: SurSyncServerState = SurSyncServerState(),
     val downloadProgress: Map<String, Float> = emptyMap(),
     val savedUrls: Set<String> = emptySet(),
     val lyrics: LyricsResult = LyricsResult(),
@@ -81,8 +100,25 @@ data class SurUiState(
 class SurViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val libraryRepo = LibraryRepository(appContext)
+    private val collectionStore = SurCollectionStore(appContext)
     private val ytRepo = YouTubeRepository()
     private val lyricsRepo = LyricsRepository()
+
+    val audioEnergy: StateFlow<Float> = SurPlaybackHub.audioEnergy
+
+    private val syncServer: SurSyncServer by lazy {
+        SurSyncServer(
+            context = appContext,
+            libraryRepo = libraryRepo,
+            collectionStore = collectionStore,
+            onDataMerged = { refreshLibrary() },
+            onHandoffPlay = { handoff -> handleDesktopHandoff(handoff) },
+            onSyncEvent = { msg ->
+                _uiState.update { it.copy(syncServerState = it.syncServerState.copy(lastSyncMessage = msg)) }
+                postMessage(msg)
+            },
+        )
+    }
 
     private val _uiState = MutableStateFlow(SurUiState())
     val uiState: StateFlow<SurUiState> = _uiState.asStateFlow()
@@ -142,7 +178,8 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                 if (snap.historyVersion != lastHistoryVersion) {
                     lastHistoryVersion = snap.historyVersion
                     val history = libraryRepo.loadHistory()
-                    _uiState.update { it.copy(historyItems = history) }
+                    val collections = collectionStore.load()
+                    _uiState.update { applyCollections(it.copy(historyItems = history), collections) }
                 }
                 _uiState.update {
                     it.copy(
@@ -156,6 +193,8 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                         repeat = snap.repeat,
                         radioEnabled = snap.radioEnabled,
                         soundProfile = snap.soundProfile,
+                        crossfadeSecs = snap.crossfadeSecs,
+                        skipSilence = snap.skipSilence,
                         sleepTimer = snap.sleepTimer,
                         queue = snap.queue,
                         queuePosition = snap.queuePosition,
@@ -184,18 +223,34 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
         refreshLibrary()
     }
 
+    private fun applyCollections(state: SurUiState, data: SurCollectionsData): SurUiState {
+        val topPlayed = data.playStats.values
+            .sortedByDescending { it.count * 1_000_000L + (it.lastPlayedMs / 1000L) }
+            .take(30)
+        return state.copy(
+            favorites = data.favorites,
+            favoriteKeys = data.favorites.map { it.key }.toSet(),
+            playlists = data.playlists,
+            mostPlayed = topPlayed,
+        )
+    }
+
     fun refreshLibrary() {
         viewModelScope.launch {
             val downloaded = libraryRepo.loadDownloadedTracks()
             val device = libraryRepo.loadAllLocalAudio()
             val history = libraryRepo.loadHistory()
             val savedMap = libraryRepo.loadSavedUrlMap()
-                _uiState.update {
-                it.copy(
-                    downloadedTracks = downloaded,
-                    deviceTracks = device,
-                    historyItems = history,
-                    savedUrls = savedMap.keys,
+            val collections = collectionStore.load()
+            _uiState.update {
+                applyCollections(
+                    it.copy(
+                        downloadedTracks = downloaded,
+                        deviceTracks = device,
+                        historyItems = history,
+                        savedUrls = savedMap.keys,
+                    ),
+                    collections,
                 )
             }
             // Speculatively pre-resolve top 2 recent online tracks so tapping Recent plays in <1s
@@ -282,16 +337,217 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun playNextTrack(track: SurTrack) {
+        if (SurPlaybackHub.service == null) connectPlaybackService()
+        val startedNow = SurPlaybackHub.insertPlayNext(track)
+        if (!startedNow) {
+            postMessage("Playing next: ${track.title}")
+        }
+    }
+
+    fun moveQueueItem(from: Int, to: Int) {
+        SurPlaybackHub.moveQueueItem(from, to)
+    }
+
+    fun removeQueueItem(index: Int) {
+        SurPlaybackHub.removeQueueItem(index)
+    }
+
     fun jumpToQueueIndex(index: Int) { SurPlaybackHub.jumpTo(index) }
     fun togglePlayPause() { SurPlaybackHub.togglePlayPause() }
     fun seekTo(ms: Long) { SurPlaybackHub.seekTo(ms) }
+    fun seekBy(deltaMs: Long) { SurPlaybackHub.seekBy(deltaMs) }
     fun skipNext() { SurPlaybackHub.skipNext() }
     fun skipPrevious() { SurPlaybackHub.skipPrevious() }
     fun toggleRadio() { SurPlaybackHub.toggleRadio() }
     fun cycleSoundProfile() { SurPlaybackHub.cycleSoundProfile() }
+    fun cycleCrossfade() { SurPlaybackHub.cycleCrossfade() }
+    fun toggleSkipSilence() { SurPlaybackHub.toggleSkipSilence() }
     fun setSleepTimerMinutes(minutes: Int) { SurPlaybackHub.setSleepTimerMinutes(minutes) }
     fun setSleepTimerEndOfTrack() { SurPlaybackHub.setSleepTimerEndOfTrack() }
     fun cancelSleepTimer() { SurPlaybackHub.cancelSleepTimer() }
+
+    fun toggleFavorite(track: SurTrack) {
+        viewModelScope.launch {
+            val (updated, added) = collectionStore.toggleFavorite(track)
+            _uiState.update { applyCollections(it, updated) }
+            postMessage(if (added) "Added to Favorites" else "Removed from Favorites")
+        }
+    }
+
+    fun createPlaylist(name: String, initialTracks: List<SurTrack> = emptyList()) {
+        viewModelScope.launch {
+            val (updated, pl) = collectionStore.createPlaylist(name, initialTracks)
+            _uiState.update { applyCollections(it, updated) }
+            postMessage("Created playlist: ${pl.name}")
+        }
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        viewModelScope.launch {
+            val updated = collectionStore.deletePlaylist(playlistId)
+            _uiState.update { applyCollections(it, updated) }
+            postMessage("Deleted playlist")
+        }
+    }
+
+    fun addTrackToPlaylist(playlistId: String, track: SurTrack) {
+        viewModelScope.launch {
+            val (updated, added) = collectionStore.addTrackToPlaylist(playlistId, track)
+            _uiState.update { applyCollections(it, updated) }
+            postMessage(if (added) "Added to playlist" else "Already in playlist")
+        }
+    }
+
+    fun removeTrackFromPlaylist(playlistId: String, trackKey: String) {
+        viewModelScope.launch {
+            val updated = collectionStore.removeTrackFromPlaylist(playlistId, trackKey)
+            _uiState.update { applyCollections(it, updated) }
+        }
+    }
+
+    fun handleSharedUrl(rawText: String) {
+        val url = SurFormatters.extractFirstUrl(rawText) ?: return
+        if (SurFormatters.looksLikePlaylistUrl(url)) {
+            importPlaylistUrl(url)
+        } else {
+            postMessage("Opening shared link in Sur...")
+            viewModelScope.launch {
+                try {
+                    val hits = ytRepo.search(url)
+                    val first = hits.firstOrNull()
+                    if (first != null) {
+                        val track = SurTrack(
+                            id = "online:${first.pageUrl}",
+                            title = first.title,
+                            artist = first.artist,
+                            uri = "",
+                            isOnline = true,
+                            pageUrl = first.pageUrl,
+                            artworkUri = first.thumbnailUrl,
+                            durationMs = (first.durationSecs.coerceAtLeast(0L)) * 1000L,
+                        )
+                        playQueue(listOf(track), 0)
+                    } else {
+                        postMessage("Could not load shared link")
+                    }
+                } catch (e: Exception) {
+                    postMessage("Shared link error: ${e.message ?: "failed"}")
+                }
+            }
+        }
+    }
+
+    fun importPlaylistUrl(url: String) {
+        _uiState.update { it.copy(isImportingPlaylist = true, importedPlaylist = null) }
+        postMessage("Loading YouTube playlist...")
+        viewModelScope.launch {
+            try {
+                val imported = ytRepo.extractPlaylist(url)
+                _uiState.update { it.copy(isImportingPlaylist = false, importedPlaylist = imported) }
+                if (imported.tracks.isEmpty()) {
+                    postMessage("No playable tracks found in playlist")
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isImportingPlaylist = false, importedPlaylist = null) }
+                postMessage("Playlist import failed: ${e.message ?: "error"}")
+            }
+        }
+    }
+
+    fun dismissImportedPlaylist() {
+        _uiState.update { it.copy(importedPlaylist = null, isImportingPlaylist = false) }
+    }
+
+    fun playImportedPlaylist(shuffle: Boolean = false) {
+        val imp = _uiState.value.importedPlaylist ?: return
+        val tracks = imp.tracks.map { r ->
+            SurTrack(
+                id = "online:${r.pageUrl}",
+                title = r.title,
+                artist = r.artist,
+                uri = "",
+                isOnline = true,
+                pageUrl = r.pageUrl,
+                artworkUri = r.thumbnailUrl,
+                durationMs = (r.durationSecs.coerceAtLeast(0L)) * 1000L,
+            )
+        }
+        if (tracks.isEmpty()) return
+        val ordered = if (shuffle) tracks.shuffled() else tracks
+        playQueue(ordered, 0)
+        dismissImportedPlaylist()
+    }
+
+    fun saveImportedPlaylist() {
+        val imp = _uiState.value.importedPlaylist ?: return
+        val tracks = imp.tracks.map { r ->
+            SurTrack(
+                id = "online:${r.pageUrl}",
+                title = r.title,
+                artist = r.artist,
+                uri = "",
+                isOnline = true,
+                pageUrl = r.pageUrl,
+                artworkUri = r.thumbnailUrl,
+                durationMs = (r.durationSecs.coerceAtLeast(0L)) * 1000L,
+            )
+        }
+        createPlaylist(imp.title, tracks)
+        dismissImportedPlaylist()
+    }
+
+    fun downloadImportedPlaylist() {
+        val imp = _uiState.value.importedPlaylist ?: return
+        val saved = _uiState.value.savedUrls
+        val toDownload = imp.tracks.filter { it.pageUrl !in saved }.take(25)
+        if (toDownload.isEmpty()) {
+            postMessage("All tracks already saved offline!")
+            dismissImportedPlaylist()
+            return
+        }
+        postMessage("Downloading ${toDownload.size} tracks to Music/Sur...")
+        dismissImportedPlaylist()
+        viewModelScope.launch {
+            for (item in toDownload) {
+                downloadOnline(item.pageUrl, item.title)
+            }
+        }
+    }
+
+    fun toggleSyncServer() {
+        val running = _uiState.value.syncServerState.running
+        if (running) {
+            syncServer.stop()
+            _uiState.update { it.copy(syncServerState = SurSyncServerState()) }
+            postMessage("Desktop sync server stopped")
+        } else {
+            val state = syncServer.start(viewModelScope)
+            _uiState.update { it.copy(syncServerState = state) }
+            postMessage("Sync ready at ${state.url} (PIN ${state.pin})")
+        }
+    }
+
+    private fun handleDesktopHandoff(handoff: SurNowPlayingHandoff) {
+        val url = handoff.pageUrl ?: return
+        viewModelScope.launch(Dispatchers.Main) {
+            val track = SurTrack(
+                id = "online:$url",
+                title = handoff.title,
+                artist = handoff.artist,
+                uri = "",
+                isOnline = true,
+                pageUrl = url,
+                artworkUri = handoff.artworkUri,
+                durationMs = handoff.durationMs,
+            )
+            playQueue(listOf(track), 0)
+            if (handoff.positionMs > 2000L) {
+                delay(1200L)
+                seekTo(handoff.positionMs)
+            }
+        }
+    }
 
     fun toggleShuffle() {
         val on = SurPlaybackHub.toggleShuffle()
@@ -335,6 +591,10 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     fun runOnlineSearch(explicitQuery: String? = null) {
         val q = (explicitQuery ?: _uiState.value.searchQuery).trim()
         if (q.isEmpty()) return
+        if (SurFormatters.looksLikePlaylistUrl(q)) {
+            importPlaylistUrl(q)
+            return
+        }
         _uiState.update { it.copy(searchQuery = q, isSearching = true, searchError = null) }
         viewModelScope.launch {
             try {
@@ -481,6 +741,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        syncServer.stop()
         controllerFuture?.let { MediaController.releaseFuture(it) }
         super.onCleared()
     }

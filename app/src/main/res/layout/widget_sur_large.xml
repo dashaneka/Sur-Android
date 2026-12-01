@@ -67,9 +67,9 @@
             android:id="@+id/widget_prev"
             android:layout_width="42dp"
             android:layout_height="42dp"
-            android:background="@android:color/transparent"
+            android:background="@drawable/widget_glass_btn"
             android:contentDescription="Previous"
-            android:padding="7dp"
+            android:padding="9dp"
             android:scaleType="fitCenter"
             android:src="@drawable/ic_widget_prev" />
 
@@ -77,21 +77,21 @@
             android:id="@+id/widget_play"
             android:layout_width="46dp"
             android:layout_height="46dp"
-            android:layout_marginStart="22dp"
-            android:layout_marginEnd="22dp"
-            android:background="@drawable/widget_play_circle"
+            android:layout_marginStart="18dp"
+            android:layout_marginEnd="18dp"
+            android:background="@drawable/widget_glass_btn"
             android:contentDescription="Play or pause"
             android:padding="11dp"
             android:scaleType="fitCenter"
-            android:src="@drawable/ic_widget_play_dark" />
+            android:src="@drawable/ic_widget_play" />
 
         <ImageButton
             android:id="@+id/widget_next"
             android:layout_width="42dp"
             android:layout_height="42dp"
-            android:background="@android:color/transparent"
+            android:background="@drawable/widget_glass_btn"
             android:contentDescription="Next"
-            android:padding="7dp"
+            android:padding="9dp"
             android:scaleType="fitCenter"
             android:src="@drawable/ic_widget_next" />
     </LinearLayout>

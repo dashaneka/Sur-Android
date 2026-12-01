@@ -65,11 +65,11 @@
 
             <ImageButton
                 android:id="@+id/widget_prev"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
-                android:background="@android:color/transparent"
+                android:layout_width="38dp"
+                android:layout_height="38dp"
+                android:background="@drawable/widget_glass_btn"
                 android:contentDescription="Previous"
-                android:padding="6dp"
+                android:padding="8dp"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_widget_prev" />
 
@@ -77,21 +77,21 @@
                 android:id="@+id/widget_play"
                 android:layout_width="44dp"
                 android:layout_height="44dp"
-                android:layout_marginStart="14dp"
-                android:layout_marginEnd="14dp"
-                android:background="@drawable/widget_play_circle"
+                android:layout_marginStart="12dp"
+                android:layout_marginEnd="12dp"
+                android:background="@drawable/widget_glass_btn"
                 android:contentDescription="Play or pause"
                 android:padding="10dp"
                 android:scaleType="fitCenter"
-                android:src="@drawable/ic_widget_play_dark" />
+                android:src="@drawable/ic_widget_play" />
 
             <ImageButton
                 android:id="@+id/widget_next"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
-                android:background="@android:color/transparent"
+                android:layout_width="38dp"
+                android:layout_height="38dp"
+                android:background="@drawable/widget_glass_btn"
                 android:contentDescription="Next"
-                android:padding="6dp"
+                android:padding="8dp"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_widget_next" />
         </LinearLayout>
