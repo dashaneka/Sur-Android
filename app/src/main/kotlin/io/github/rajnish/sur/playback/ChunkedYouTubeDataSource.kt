@@ -50,6 +50,7 @@ class ChunkedYouTubeDataSource(
 ) : DataSource {
 
     companion object {
+        const val FIRST_CHUNK_BYTES: Long = 256L * 1024L // Ultra-fast first chunk on start & uncached seeks
         const val DEFAULT_CHUNK_BYTES: Long = 512L * 1024L
         private val CONTENT_RANGE_TOTAL = Regex("""bytes\s+\d+-\d+/(\d+)""")
     }
@@ -64,6 +65,7 @@ class ChunkedYouTubeDataSource(
 
     private var activeSpec: DataSpec? = null
     private var chunkedMode = false
+    private var isFirstChunk = true
     private var currentPos = 0L
     private var totalRemaining = C.LENGTH_UNSET.toLong()
     private var chunkRemaining = 0L
@@ -91,6 +93,7 @@ class ChunkedYouTubeDataSource(
         currentPos = dataSpec.position
         totalRemaining = dataSpec.length
         knownResourceLength = C.LENGTH_UNSET.toLong()
+        isFirstChunk = true
 
         val openedLen = openNextChunk(dataSpec)
         if (knownResourceLength != C.LENGTH_UNSET.toLong()) {
@@ -108,10 +111,12 @@ class ChunkedYouTubeDataSource(
             chunkRemaining = 0L
             return 0L
         }
+        val targetChunk = if (isFirstChunk) min(FIRST_CHUNK_BYTES, chunkSizeBytes) else chunkSizeBytes
+        isFirstChunk = false
         val toRequest = if (totalRemaining != C.LENGTH_UNSET.toLong()) {
-            min(chunkSizeBytes, totalRemaining)
+            min(targetChunk, totalRemaining)
         } else {
-            chunkSizeBytes
+            targetChunk
         }
         val chunkSpec = baseSpec.buildUpon()
             .setPosition(currentPos)

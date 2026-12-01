@@ -1,5 +1,6 @@
 package io.github.rajnish.sur.ui
 
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -117,17 +118,22 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -153,6 +159,7 @@ import io.github.rajnish.sur.model.SurTrack
 import io.github.rajnish.sur.playback.SurSoundProfile
 import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.PI
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -1339,17 +1346,14 @@ private fun NowPlayingScreen(
 
     val dlProgress = track.pageUrl?.let { state.downloadProgress[it] }
     val isSaved = track.isDownloaded || (track.pageUrl != null && track.pageUrl in state.savedUrls)
+    val context = LocalContext.current
+    val fallbackHero = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .offset { IntOffset(0, animatedOffsetY.roundToInt().coerceAtLeast(0)) }
             .background(Color(0xFF0A0A0F))
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(tint.copy(alpha = 0.72f), Color(0xFF0C0C12), Color(0xFF07070B)),
-                ),
-            )
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -1370,32 +1374,82 @@ private fun NowPlayingScreen(
                         },
                     )
                 }
-            }
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            },
     ) {
+        // Full-bleed blurred ambient album-art backdrop (One UI 8 lock-screen pattern)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        alpha = 0.58f
+                        scaleX = 1.18f
+                        scaleY = 1.18f
+                    }
+                    .blur(64.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded),
+            ) {
+                if (!track.artworkUri.isNullOrBlank()) {
+                    AsyncImage(
+                        model = track.artworkUri,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else if (fallbackHero != null) {
+                    Image(
+                        bitmap = fallbackHero,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        alignment = Alignment.TopCenter,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+        // Rich atmospheric vignette scrim (keeps controls razor-sharp on all API 26-36 devices)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to tint.copy(alpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.56f else 0.78f),
+                        0.45f to Color(0x9A0E0D14),
+                        0.76f to Color(0xE609080D),
+                        1.0f to Color(0xFA06060A),
+                    ),
+                ),
+        )
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 8.dp),
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 22.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Subtle pill handle + top controls
+            // Subtle pill drag handle
             Box(
                 modifier = Modifier
                     .width(36.dp)
                     .height(4.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color.White.copy(alpha = 0.22f)),
+                    .background(Color.White.copy(alpha = 0.24f)),
             )
             Spacer(Modifier.height(6.dp))
 
+            // Clean top bar: collapse + subtle status + Sleep / Lyrics / Queue
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = onCollapse) {
-                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Collapse", tint = Color.White, modifier = Modifier.size(30.dp))
+                    Icon(
+                        Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "Collapse",
+                        tint = Color.White.copy(alpha = 0.92f),
+                        modifier = Modifier.size(30.dp),
+                    )
                 }
                 Column(
                     modifier = Modifier.weight(1f),
@@ -1403,13 +1457,13 @@ private fun NowPlayingScreen(
                 ) {
                     Text(
                         text = when {
-                            track.isDownloaded -> "OFFLINE · MUSIC/SUR"
+                            track.isDownloaded -> "OFFLINE · SUR"
                             track.isOnline -> "ONLINE STREAM"
                             else -> "NOW PLAYING"
                         },
                         style = MaterialTheme.typography.labelMedium,
-                        letterSpacing = 1.3.sp,
-                        color = Color.White.copy(alpha = 0.65f),
+                        letterSpacing = 1.4.sp,
+                        color = Color.White.copy(alpha = 0.68f),
                     )
                     if (state.sleepTimer.active) {
                         Text(
@@ -1417,49 +1471,40 @@ private fun NowPlayingScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = accent,
                         )
-                    } else if (state.soundProfile != SurSoundProfile.OFF) {
-                        Text(
-                            text = state.soundProfile.label.uppercase(),
-                            style = MaterialTheme.typography.labelSmall,
-                            letterSpacing = 0.8.sp,
-                            color = accent.copy(alpha = 0.85f),
-                        )
                     }
-                }
-                IconButton(onClick = onCycleSoundProfile) {
-                    Icon(
-                        Icons.Rounded.GraphicEq,
-                        contentDescription = "Sound: ${state.soundProfile.label}",
-                        tint = if (state.soundProfile != SurSoundProfile.OFF) accent else Color.White.copy(alpha = 0.5f),
-                    )
                 }
                 IconButton(onClick = onOpenSleepTimer) {
                     Icon(
                         Icons.Rounded.Bedtime,
                         contentDescription = "Sleep Timer",
-                        tint = if (state.sleepTimer.active) accent else Color.White.copy(alpha = 0.85f),
+                        tint = if (state.sleepTimer.active) accent else Color.White.copy(alpha = 0.80f),
                     )
                 }
                 IconButton(onClick = onToggleLyrics) {
                     Icon(
                         Icons.Rounded.Lyrics,
                         contentDescription = "Lyrics",
-                        tint = if (showLyrics) accent else Color.White.copy(alpha = 0.85f),
+                        tint = if (showLyrics) accent else Color.White.copy(alpha = 0.80f),
                     )
                 }
                 IconButton(onClick = onOpenQueue) {
-                    Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Up Next Queue", tint = Color.White)
+                    Icon(
+                        Icons.AutoMirrored.Rounded.QueueMusic,
+                        contentDescription = "Up Next Queue",
+                        tint = Color.White.copy(alpha = 0.90f),
+                    )
                 }
             }
 
-            Spacer(Modifier.weight(0.5f))
+            Spacer(Modifier.weight(0.55f))
 
-            // Cover Art OR Synced Lyrics Panel (#1 swipe left/right on cover art + #10 LRCLIB synced lyrics)
+            // Large One UI 8 rounded cover-art card with Title + Artist overlaid at bottom
+            val cardShape = RoundedCornerShape(30.dp)
             AnimatedContent(
                 targetState = showLyrics,
                 label = "cover_or_lyrics",
                 modifier = Modifier
-                    .fillMaxWidth(0.86f)
+                    .fillMaxWidth()
                     .aspectRatio(1f),
             ) { lyricsVisible ->
                 if (lyricsVisible) {
@@ -1472,7 +1517,7 @@ private fun NowPlayingScreen(
                     )
                 } else {
                     val coverBreathScale by animateFloatAsState(
-                        targetValue = if (state.isPlaying) 1.0f else 0.94f,
+                        targetValue = if (state.isPlaying) 1.0f else 0.95f,
                         animationSpec = spring(
                             dampingRatio = Spring.DampingRatioMediumBouncy,
                             stiffness = Spring.StiffnessLow,
@@ -1511,13 +1556,11 @@ private fun NowPlayingScreen(
                                         },
                                     )
                                 }
-                                .shadow(24.dp, RoundedCornerShape(24.dp))
-                                .clip(RoundedCornerShape(24.dp))
+                                .shadow(28.dp, cardShape)
+                                .clip(cardShape)
                                 .background(Color(0xFF191926)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            val context = LocalContext.current
-                            val fallbackHero = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
                             if (fallbackHero != null) {
                                 Image(
                                     bitmap = fallbackHero,
@@ -1540,6 +1583,98 @@ private fun NowPlayingScreen(
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             }
+                            // Subtle top-start codec badge (OPUS / FLAC)
+                            if (shownTrack.codecBadge.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color.Black.copy(alpha = 0.46f),
+                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.12f)),
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(14.dp),
+                                ) {
+                                    Text(
+                                        text = shownTrack.codecBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.6.sp,
+                                        color = Color.White.copy(alpha = 0.90f),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                            // Top-end circular frosted Save Offline button
+                            if (shownTrack.isOnline && shownTrack.pageUrl != null) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.Black.copy(alpha = 0.52f),
+                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.14f)),
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(14.dp)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = dlProgress == null && !isSaved, onClick = onSaveOffline),
+                                ) {
+                                    Box(modifier = Modifier.padding(9.dp), contentAlignment = Alignment.Center) {
+                                        DownloadStatusIcon(progress = dlProgress, isSaved = isSaved, accent = accent)
+                                    }
+                                }
+                            }
+                            // Soft bottom gradient scrim + overlaid marquee Title & Artist (One UI 8 lockscreen pattern)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            0.0f to Color.Transparent,
+                                            0.52f to Color.Transparent,
+                                            0.78f to Color(0x8C08080D),
+                                            1.0f to Color(0xE808080D),
+                                        ),
+                                    ),
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    text = shownTrack.title,
+                                    style = MaterialTheme.typography.titleLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        shadow = Shadow(
+                                            color = Color.Black.copy(alpha = 0.65f),
+                                            offset = Offset(0f, 2f),
+                                            blurRadius = 8f,
+                                        ),
+                                    ),
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .basicMarquee(iterations = Int.MAX_VALUE),
+                                )
+                                if (shownTrack.subtitle.isNotBlank()) {
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = shownTrack.subtitle,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            shadow = Shadow(
+                                                color = Color.Black.copy(alpha = 0.55f),
+                                                offset = Offset(0f, 1.5f),
+                                                blurRadius = 6f,
+                                            ),
+                                        ),
+                                        color = Color.White.copy(alpha = 0.88f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
                             if (state.isLoadingTrack) {
                                 Box(
                                     modifier = Modifier
@@ -1550,95 +1685,79 @@ private fun NowPlayingScreen(
                                     CircularProgressIndicator(color = accent)
                                 }
                             }
-                            if (shownTrack.isOnline && shownTrack.pageUrl != null) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = Color.Black.copy(alpha = 0.68f),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(12.dp)
-                                        .clip(CircleShape)
-                                        .clickable(enabled = dlProgress == null && !isSaved, onClick = onSaveOffline),
-                                ) {
-                                    Box(modifier = Modifier.padding(10.dp), contentAlignment = Alignment.Center) {
-                                        DownloadStatusIcon(progress = dlProgress, isSaved = isSaved, accent = accent)
-                                    }
-                                }
-                            }
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.weight(0.6f))
+            Spacer(Modifier.height(20.dp))
 
-            // Title (marquee) + Codec Badge + Subtitle
+            // Output & Sound Boost row (matches One UI 8 "This phone" + audio action icon row)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
             ) {
-                Text(
-                    text = track.title,
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                    maxLines = 1,
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .basicMarquee(iterations = Int.MAX_VALUE),
-                )
-                if (track.codecBadge.isNotBlank()) {
-                    Spacer(Modifier.width(8.dp))
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = accent.copy(alpha = 0.22f),
-                    ) {
-                        Text(
-                            text = track.codecBadge,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = accent,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
+                val audioLabel = if (state.soundProfile != SurSoundProfile.OFF) {
+                    "This phone · ${state.soundProfile.label}"
+                } else {
+                    "This phone · Original"
                 }
-            }
-            if (track.subtitle.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
                 Text(
-                    text = track.subtitle,
+                    text = audioLabel,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White.copy(alpha = 0.72f),
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White.copy(alpha = 0.88f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onCycleSoundProfile)
+                        .padding(vertical = 4.dp),
                 )
+                IconButton(
+                    onClick = onCycleSoundProfile,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.GraphicEq,
+                        contentDescription = "Sound Profile: ${state.soundProfile.label}",
+                        tint = if (state.soundProfile != SurSoundProfile.OFF) accent else Color.White.copy(alpha = 0.82f),
+                        modifier = Modifier.size(23.dp),
+                    )
+                }
             }
 
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(10.dp))
 
-            // One UI 8 / Material 3 Expressive animated wavy timeline + time readouts
-            val waveInfinite = rememberInfiniteTransition(label = "wave_seek")
+            // One UI 8 Layered Glowing Liquid-Wave Timeline + White-Ringed Orb Thumb
+            val waveInfinite = rememberInfiniteTransition(label = "liquid_wave_seek")
             val wavePhase by waveInfinite.animateFloat(
                 initialValue = 0f,
                 targetValue = (2.0 * PI).toFloat(),
                 animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 1150, easing = LinearEasing),
+                    animation = tween(durationMillis = 2200, easing = LinearEasing),
                     repeatMode = RepeatMode.Restart,
                 ),
-                label = "wave_phase",
+                label = "liquid_wave_phase",
             )
             val density = LocalDensity.current
             val waveAmpPx by animateFloatAsState(
-                targetValue = if (state.isPlaying && !isDraggingSeek) with(density) { 4.2.dp.toPx() } else 0f,
-                animationSpec = tween(durationMillis = 320),
-                label = "wave_amp",
+                targetValue = if (state.isPlaying && !isDraggingSeek) with(density) { 12.5.dp.toPx() } else 0f,
+                animationSpec = tween(durationMillis = 360),
+                label = "liquid_wave_amp",
             )
-            val thumbHeightDp by animateFloatAsState(
-                targetValue = if (isDraggingSeek) 22f else 17f,
-                animationSpec = tween(durationMillis = 140),
-                label = "thumb_h",
+            val thumbSizeDp by animateFloatAsState(
+                targetValue = if (isDraggingSeek) 24f else 20f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium,
+                ),
+                label = "orb_thumb_size",
             )
+            val waveHighlight = remember(accent) { lerp(accent, Color.White, 0.45f) }
 
             Slider(
                 value = sliderValue,
@@ -1656,10 +1775,33 @@ private fun NowPlayingScreen(
                 thumb = {
                     Box(
                         modifier = Modifier
-                            .width(4.5.dp)
-                            .height(thumbHeightDp.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(accent),
+                            .size(thumbSizeDp.dp)
+                            .drawBehind {
+                                val glowRadius = size.minDimension * 1.15f
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            accent.copy(alpha = 0.56f),
+                                            accent.copy(alpha = 0.18f),
+                                            Color.Transparent,
+                                        ),
+                                        center = center,
+                                        radius = glowRadius,
+                                    ),
+                                    radius = glowRadius,
+                                )
+                                val orbRadius = size.minDimension / 2f
+                                val borderStroke = 2.6.dp.toPx()
+                                drawCircle(
+                                    color = accent,
+                                    radius = orbRadius - borderStroke * 0.45f,
+                                )
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = orbRadius - borderStroke / 2f,
+                                    style = Stroke(width = borderStroke),
+                                )
+                            },
                     )
                 },
                 track = { sliderState ->
@@ -1678,103 +1820,157 @@ private fun NowPlayingScreen(
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(22.dp),
+                            .height(34.dp),
                     ) {
                         val cy = size.height / 2f
                         val activeX = size.width * frac
                         val bufferedX = size.width * bufferedFrac
-                        val baseStroke = 3.2.dp.toPx()
-                        val waveStroke = 3.6.dp.toPx()
-                        val wavelengthPx = 28.dp.toPx()
-                        val taperPx = 14.dp.toPx()
+                        val trackStroke = 4.6.dp.toPx()
 
-                        // Unplayed straight track ahead of thumb
+                        // Right unplayed straight track
                         if (activeX < size.width) {
                             drawLine(
-                                color = Color.White.copy(alpha = 0.14f),
+                                color = Color.White.copy(alpha = 0.24f),
                                 start = Offset(activeX, cy),
                                 end = Offset(size.width, cy),
-                                strokeWidth = baseStroke,
+                                strokeWidth = trackStroke,
                                 cap = StrokeCap.Round,
                             )
                         }
-                        // Buffered-ahead indicator
+                        // Buffered-ahead portion on right
                         if (bufferedX > activeX) {
                             drawLine(
-                                color = Color.White.copy(alpha = 0.28f),
+                                color = Color.White.copy(alpha = 0.42f),
                                 start = Offset(activeX, cy),
                                 end = Offset(bufferedX, cy),
-                                strokeWidth = baseStroke,
+                                strokeWidth = trackStroke,
                                 cap = StrokeCap.Round,
                             )
                         }
-                        // Animated wavy squiggle on played portion
+                        // Left played side: 3 layered organic rising liquid wave hills + glowing baseline
                         if (activeX > 1f) {
-                            if (waveAmpPx <= 0.15f) {
-                                drawLine(
-                                    color = accent,
-                                    start = Offset(0f, cy),
-                                    end = Offset(activeX, cy),
-                                    strokeWidth = waveStroke,
-                                    cap = StrokeCap.Round,
-                                )
-                            } else {
-                                val path = Path()
-                                val twoPiOverLambda = (2.0 * PI).toFloat() / wavelengthPx
-                                val step = 2.5f
-                                var x = 0f
-                                var started = false
-                                while (x <= activeX) {
-                                    val edgeTaper = ((activeX - x) / taperPx).coerceIn(0f, 1f)
-                                    val startTaper = (x / (taperPx * 0.6f)).coerceIn(0f, 1f)
-                                    val y = cy + waveAmpPx * edgeTaper * startTaper * sin(x * twoPiOverLambda - wavePhase)
-                                    if (!started) {
-                                        path.moveTo(x, y)
-                                        started = true
-                                    } else {
-                                        path.lineTo(x, y)
+                            if (waveAmpPx > 0.25f && activeX > 16f) {
+                                val wavelength1 = (activeX * 0.62f).coerceIn(58.dp.toPx(), 135.dp.toPx())
+                                val wavelength2 = wavelength1 * 0.56f
+                                val k1 = (2.0 * PI).toFloat() / wavelength1
+                                val k2 = (2.0 * PI).toFloat() / wavelength2
+                                val step = 3f
+
+                                fun drawLiquidRibbon(
+                                    phaseShift: Float,
+                                    freqScale: Float,
+                                    ampScale: Float,
+                                    brush: Brush,
+                                ) {
+                                    val path = Path()
+                                    path.moveTo(0f, cy)
+                                    var x = 0f
+                                    while (x < activeX) {
+                                        val t = (x / activeX).coerceIn(0f, 1f)
+                                        val edgeEnv = sin(PI * t).toFloat().coerceAtLeast(0f).pow(0.82f)
+                                        val harmonic = 0.56f +
+                                            0.30f * sin(x * k1 * freqScale - wavePhase + phaseShift) +
+                                            0.14f * sin(x * k2 * freqScale + wavePhase * 0.72f - phaseShift * 1.25f)
+                                        val h = waveAmpPx * ampScale * edgeEnv * harmonic.coerceIn(0f, 1.15f)
+                                        path.lineTo(x, cy - h)
+                                        x += step
                                     }
-                                    x += step
+                                    path.lineTo(activeX, cy)
+                                    path.close()
+                                    drawPath(path = path, brush = brush)
                                 }
-                                path.lineTo(activeX, cy)
-                                drawPath(
-                                    path = path,
-                                    color = accent,
-                                    style = Stroke(
-                                        width = waveStroke,
-                                        cap = StrokeCap.Round,
-                                        join = StrokeJoin.Round,
+
+                                // Back ethereal white-tinted mist hill
+                                drawLiquidRibbon(
+                                    phaseShift = 1.65f,
+                                    freqScale = 0.84f,
+                                    ampScale = 1.06f,
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(Color.White.copy(alpha = 0.36f), accent.copy(alpha = 0.12f)),
+                                        startY = (cy - waveAmpPx * 1.15f).coerceAtLeast(0f),
+                                        endY = cy,
+                                    ),
+                                )
+                                // Mid translucent accent wave hill
+                                drawLiquidRibbon(
+                                    phaseShift = 0.75f,
+                                    freqScale = 1.06f,
+                                    ampScale = 0.90f,
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(waveHighlight.copy(alpha = 0.62f), accent.copy(alpha = 0.34f)),
+                                        startY = (cy - waveAmpPx).coerceAtLeast(0f),
+                                        endY = cy,
+                                    ),
+                                )
+                                // Front vibrant luminous gradient wave hill
+                                drawLiquidRibbon(
+                                    phaseShift = 0f,
+                                    freqScale = 1.24f,
+                                    ampScale = 0.74f,
+                                    brush = Brush.horizontalGradient(
+                                        colors = listOf(
+                                            accent.copy(alpha = 0.90f),
+                                            waveHighlight.copy(alpha = 0.96f),
+                                            accent.copy(alpha = 0.94f),
+                                        ),
+                                        startX = 0f,
+                                        endX = activeX.coerceAtLeast(1f),
                                     ),
                                 )
                             }
+
+                            // Soft glow beneath the active progress bar
+                            drawLine(
+                                color = accent.copy(alpha = 0.24f),
+                                start = Offset(0f, cy),
+                                end = Offset(activeX, cy),
+                                strokeWidth = 10.dp.toPx(),
+                                cap = StrokeCap.Round,
+                            )
+                            // Crisp luminous active baseline
+                            drawLine(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(accent, waveHighlight, accent),
+                                    startX = 0f,
+                                    endX = activeX.coerceAtLeast(1f),
+                                ),
+                                start = Offset(0f, cy),
+                                end = Offset(activeX, cy),
+                                strokeWidth = trackStroke,
+                                cap = StrokeCap.Round,
+                            )
                         }
                     }
                 },
                 colors = SliderDefaults.colors(
                     thumbColor = accent,
                     activeTrackColor = accent,
-                    inactiveTrackColor = Color.White.copy(alpha = 0.16f),
+                    inactiveTrackColor = Color.White.copy(alpha = 0.20f),
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
-            Row(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+            ) {
                 val shownPos = if (isDraggingSeek && state.durationMs > 0L) (dragSeekPos * state.durationMs).toLong() else state.positionMs
                 Text(
                     text = SurFormatters.formatTime(shownPos),
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color.White.copy(alpha = 0.65f),
+                    color = Color.White.copy(alpha = 0.78f),
                 )
                 Spacer(Modifier.weight(1f))
                 Text(
                     text = SurFormatters.formatTime(state.durationMs),
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color.White.copy(alpha = 0.65f),
+                    color = Color.White.copy(alpha = 0.78f),
                 )
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(16.dp))
 
-            // Transport controls
+            // Frosted Circular Glass Transport Controls (One UI 8 lock-screen pattern)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1784,39 +1980,29 @@ private fun NowPlayingScreen(
                     Icon(
                         Icons.Rounded.Shuffle,
                         contentDescription = "Shuffle",
-                        tint = if (state.shuffle) accent else Color.White.copy(alpha = 0.55f),
+                        tint = if (state.shuffle) accent else Color.White.copy(alpha = 0.52f),
+                        modifier = Modifier.size(22.dp),
                     )
                 }
-                IconButton(onClick = onPrev, modifier = Modifier.size(52.dp)) {
-                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(34.dp))
-                }
-                val playInteraction = remember { MutableInteractionSource() }
-                val playPressed by playInteraction.collectIsPressedAsState()
-                val playScale by animateFloatAsState(
-                    targetValue = if (playPressed) 0.90f else 1f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMedium,
-                    ),
-                    label = "play_press_scale",
-                )
-                Surface(
-                    shape = CircleShape,
-                    color = accent,
-                    modifier = Modifier
-                        .size(68.dp)
-                        .graphicsLayer {
-                            scaleX = playScale
-                            scaleY = playScale
-                        }
-                        .clip(CircleShape)
-                        .clickable(
-                            interactionSource = playInteraction,
-                            indication = null,
-                            onClick = onPlayPause,
-                        ),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    FrostedTransportButton(
+                        size = 56.dp,
+                        onClick = onPrev,
+                    ) {
+                        Icon(
+                            Icons.Rounded.SkipPrevious,
+                            contentDescription = "Previous",
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp),
+                        )
+                    }
+                    FrostedTransportButton(
+                        size = 62.dp,
+                        onClick = onPlayPause,
+                    ) {
                         AnimatedContent(
                             targetState = state.isPlaying,
                             transitionSpec = {
@@ -1828,26 +2014,74 @@ private fun NowPlayingScreen(
                             Icon(
                                 if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                 contentDescription = if (playing) "Pause" else "Play",
-                                tint = Color(0xFF0A0A0F),
-                                modifier = Modifier.size(36.dp),
+                                tint = Color.White,
+                                modifier = Modifier.size(32.dp),
                             )
                         }
                     }
-                }
-                IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
-                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(34.dp))
+                    FrostedTransportButton(
+                        size = 56.dp,
+                        onClick = onNext,
+                    ) {
+                        Icon(
+                            Icons.Rounded.SkipNext,
+                            contentDescription = "Next",
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp),
+                        )
+                    }
                 }
                 IconButton(onClick = onCycleRepeat) {
                     val repeatIcon = if (state.repeat == SurRepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat
                     Icon(
                         repeatIcon,
                         contentDescription = state.repeat.label(),
-                        tint = if (state.repeat != SurRepeatMode.OFF) accent else Color.White.copy(alpha = 0.55f),
+                        tint = if (state.repeat != SurRepeatMode.OFF) accent else Color.White.copy(alpha = 0.52f),
+                        modifier = Modifier.size(22.dp),
                     )
                 }
             }
 
-            Spacer(Modifier.weight(0.45f))
+            Spacer(Modifier.weight(0.5f))
+        }
+    }
+}
+
+@Composable
+private fun FrostedTransportButton(
+    size: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.90f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "frosted_btn_scale",
+    )
+    Surface(
+        shape = CircleShape,
+        color = Color.White.copy(alpha = if (pressed) 0.22f else 0.13f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.09f)),
+        modifier = Modifier
+            .size(size)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            ),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            content()
         }
     }
 }
@@ -1861,8 +2095,9 @@ private fun SyncedLyricsPanel(
     onSeek: (Long) -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = Color.Black.copy(alpha = 0.42f),
+        shape = RoundedCornerShape(30.dp),
+        color = Color.Black.copy(alpha = 0.48f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
         modifier = Modifier.fillMaxSize(),
     ) {
         when {

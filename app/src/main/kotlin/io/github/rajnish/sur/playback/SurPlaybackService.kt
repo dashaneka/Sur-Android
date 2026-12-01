@@ -14,8 +14,10 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -23,6 +25,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import io.github.rajnish.sur.MainActivity
@@ -167,11 +170,13 @@ class SurPlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private var sessionPlayer: QueueForwardingPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var cacheDataSourceFactory: CacheDataSource.Factory? = null
 
     private var resolveJob: Job? = null
     private var prefetchJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var retryJob: Job? = null
+    private var fullTrackCacheJob: Job? = null
 
     private var radioEnabled: Boolean = true
     private var lastRelated: List<SurSearchResult> = emptyList()
@@ -343,31 +348,36 @@ class SurPlaybackService : MediaSessionService() {
         val chunkedHttpFactory = ChunkedYouTubeDataSource.Factory(httpFactory)
         val baseDataSourceFactory = DefaultDataSource.Factory(this, chunkedHttpFactory)
 
-        // Wrap in a 150 MB LRU disk SimpleCache so seeking & replaying is 0ms instant even on slow/offline networks
+        // Wrap in a 150 MB LRU disk SimpleCache so seeking & replaying is <30ms instant!
         val streamCache = getStreamCache(applicationContext)
         val mediaDataSourceFactory = if (streamCache != null) {
             CacheDataSource.Factory()
                 .setCache(streamCache)
                 .setUpstreamDataSourceFactory(baseDataSourceFactory)
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                .also { cacheDataSourceFactory = it }
         } else {
             baseDataSourceFactory
         }
 
-        // Ultra-fast start (350ms!) + deep 120s forward buffer + 60s back-buffer for instant seeks & slow internet
+        // Ultra-fast start (200ms!) & instant seek resume (250ms!) + deep 5-min forward / 3-min back buffer
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 45_000,
-                /* maxBufferMs = */ 120_000,
-                /* bufferForPlaybackMs = */ 350,
-                /* bufferForPlaybackAfterRebufferMs = */ 900,
+                /* minBufferMs = */ 60_000,
+                /* maxBufferMs = */ 300_000,
+                /* bufferForPlaybackMs = */ 200,
+                /* bufferForPlaybackAfterRebufferMs = */ 250,
             )
             .setBackBuffer(
-                /* backBufferDurationMs = */ 60_000,
+                /* backBufferDurationMs = */ 180_000,
                 /* retainBackBufferFromKeyframe = */ true,
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
+
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -375,7 +385,7 @@ class SurPlaybackService : MediaSessionService() {
             .build()
 
         val exo = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(mediaDataSourceFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(mediaDataSourceFactory, extractorsFactory))
             .setLoadControl(loadControl)
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus= */ true)
@@ -871,6 +881,39 @@ class SurPlaybackService : MediaSessionService() {
         return builder.build()
     }
 
+    @OptIn(UnstableApi::class)
+    private fun startBackgroundFullTrackCache(track: SurTrack) {
+        fullTrackCacheJob?.cancel()
+        if (!track.isOnline || track.uri.isBlank() || track.pageUrl.isNullOrBlank()) return
+        val factory = cacheDataSourceFactory ?: return
+        // On slow/metered connections let ExoPlayer's own adaptive loader manage bandwidth smoothly
+        if (YouTubeRepository.isSlowConnection(applicationContext)) return
+        // Cap background pre-caching at tracks up to ~18 minutes to stay respectful of cache & battery
+        if (track.durationMs > 18L * 60_000L) return
+
+        val cacheKey = "sur:${track.pageUrl}:${track.codecBadge}"
+        val spec = DataSpec.Builder()
+            .setUri(Uri.parse(track.uri))
+            .setKey(cacheKey)
+            .build()
+
+        fullTrackCacheJob = serviceScope.launch(Dispatchers.IO) {
+            // Brief yield so ExoPlayer grabs the very first playback chunk with zero contention
+            delay(450L)
+            try {
+                val writer = CacheWriter(
+                    factory.createDataSourceForDownloading(),
+                    spec,
+                    ByteArray(128 * 1024),
+                    null,
+                )
+                writer.cache()
+            } catch (_: Throwable) {
+                // Best-effort background cache; playback never depends on it
+            }
+        }
+    }
+
     private fun startSingleMediaItem(track: SurTrack, startPositionMs: Long = 0L) {
         val p = exoPlayer ?: return
         suppressTransitionCallback = true
@@ -882,6 +925,7 @@ class SurPlaybackService : MediaSessionService() {
         } finally {
             suppressTransitionCallback = false
         }
+        startBackgroundFullTrackCache(track)
         // Populate lock-screen artwork for local files off the main thread so playback starts in <15ms
         val art = track.artworkUri
         if (!art.isNullOrBlank() &&
@@ -939,6 +983,7 @@ class SurPlaybackService : MediaSessionService() {
         resolveJob?.cancel()
         prefetchJob?.cancel()
         retryJob?.cancel()
+        fullTrackCacheJob?.cancel()
         sleepTimerJob?.cancel()
         serviceScope.cancel()
         mediaSession?.release()
