@@ -100,6 +100,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -107,6 +108,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -147,6 +149,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -276,21 +279,31 @@ fun SurApp(
                         containerColor = Color(0xFF0E0E15),
                         tonalElevation = 0.dp,
                     ) {
+                        val navColors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = accent,
+                            selectedTextColor = accent,
+                            indicatorColor = accent.copy(alpha = 0.18f),
+                            unselectedIconColor = Color(0xFF9E9BB2),
+                            unselectedTextColor = Color(0xFF9E9BB2),
+                        )
                         NavigationBarItem(
                             selected = selectedTab == 0,
                             onClick = { selectedTab = 0 },
+                            colors = navColors,
                             icon = { Icon(Icons.Rounded.LibraryMusic, contentDescription = "Library") },
                             label = { Text("Library") },
                         )
                         NavigationBarItem(
                             selected = selectedTab == 1,
                             onClick = { selectedTab = 1 },
+                            colors = navColors,
                             icon = { Icon(Icons.Rounded.Search, contentDescription = "Search") },
                             label = { Text("Search") },
                         )
                         NavigationBarItem(
                             selected = selectedTab == 2,
                             onClick = { selectedTab = 2 },
+                            colors = navColors,
                             icon = { Icon(Icons.Rounded.History, contentDescription = "History") },
                             label = { Text("History") },
                         )
@@ -414,7 +427,6 @@ fun SurApp(
                     onOpenSleepTimer = { showSleepSheet = true },
                     onCycleSoundProfile = viewModel::cycleSoundProfile,
                     onToggleFavorite = { viewModel.toggleFavorite(track) },
-                    onAddToPlaylist = { playlistPickerTrack = track },
                     onSaveOffline = {
                         track.pageUrl?.let { url -> viewModel.downloadOnline(url, track.title) }
                     },
@@ -458,6 +470,7 @@ fun SurApp(
                     sleepTimer = state.sleepTimer,
                     crossfadeSecs = state.crossfadeSecs,
                     skipSilence = state.skipSilence,
+                    hasCurrentTrack = state.currentTrack != null,
                     accent = accent,
                     onSelectMinutes = { mins ->
                         viewModel.setSleepTimerMinutes(mins)
@@ -473,6 +486,10 @@ fun SurApp(
                     },
                     onCycleCrossfade = viewModel::cycleCrossfade,
                     onToggleSkipSilence = viewModel::toggleSkipSilence,
+                    onAddCurrentToPlaylist = {
+                        showSleepSheet = false
+                        playlistPickerTrack = state.currentTrack
+                    },
                 )
             }
         }
@@ -632,6 +649,7 @@ private fun LibraryTab(
         }
 
         item {
+            val chipColors = surChipColors(accent)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -641,28 +659,29 @@ private fun LibraryTab(
                 FilterChip(
                     selected = filter == 0,
                     onClick = { filter = 0 },
+                    colors = chipColors,
+                    border = surChipBorder(filter == 0, accent),
                     label = { Text("Downloaded (${state.downloadedTracks.size})") },
                 )
                 FilterChip(
                     selected = filter == 2,
                     onClick = { filter = 2 },
-                    leadingIcon = {
-                        Icon(
-                            if (filter == 2) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    },
+                    colors = chipColors,
+                    border = surChipBorder(filter == 2, accent),
                     label = { Text("Favorites (${state.favorites.size})") },
                 )
                 FilterChip(
                     selected = filter == 3,
                     onClick = { filter = 3 },
+                    colors = chipColors,
+                    border = surChipBorder(filter == 3, accent),
                     label = { Text("Playlists (${state.playlists.size})") },
                 )
                 FilterChip(
                     selected = filter == 4,
                     onClick = { filter = 4 },
+                    colors = chipColors,
+                    border = surChipBorder(filter == 4, accent),
                     label = { Text("Most Played") },
                 )
                 FilterChip(
@@ -671,6 +690,8 @@ private fun LibraryTab(
                         filter = 1
                         if (!state.hasAudioPermission) onRequestAudioPermission()
                     },
+                    colors = chipColors,
+                    border = surChipBorder(filter == 1, accent),
                     label = { Text("On Device (${state.deviceTracks.size})") },
                 )
             }
@@ -1360,20 +1381,33 @@ private fun HistoryTab(
             )
             if (mode == 0 && state.historyItems.isNotEmpty()) {
                 TextButton(onClick = onClearHistory) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Clear")
+                    Text("Clear", color = accent)
                 }
             } else if (mode == 1 && state.downloadedTracks.isNotEmpty()) {
                 TextButton(onClick = { onPlayDownloaded(state.downloadedTracks, 0) }) {
-                    Text("Play All")
+                    Text("Play All", color = accent, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
+        val historyChipColors = surChipColors(accent)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = mode == 0, onClick = { mode = 0 }, label = { Text("Recent") })
-            FilterChip(selected = mode == 1, onClick = { mode = 1 }, label = { Text("Downloaded") })
+            FilterChip(
+                selected = mode == 0,
+                onClick = { mode = 0 },
+                colors = historyChipColors,
+                border = surChipBorder(mode == 0, accent),
+                label = { Text("Recent") },
+            )
+            FilterChip(
+                selected = mode == 1,
+                onClick = { mode = 1 },
+                colors = historyChipColors,
+                border = surChipBorder(mode == 1, accent),
+                label = { Text("Downloaded") },
+            )
         }
 
         if (mode == 0) {
@@ -1432,6 +1466,23 @@ private fun HistoryTab(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun surChipColors(accent: Color) = FilterChipDefaults.filterChipColors(
+    containerColor = Color(0xFF14141E),
+    labelColor = Color(0xFFC5C2D6),
+    iconColor = Color(0xFFC5C2D6),
+    selectedContainerColor = accent.copy(alpha = 0.20f),
+    selectedLabelColor = accent,
+    selectedLeadingIconColor = accent,
+)
+
+@Composable
+private fun surChipBorder(selected: Boolean, accent: Color) = BorderStroke(
+    width = 1.dp,
+    color = if (selected) accent.copy(alpha = 0.42f) else Color.White.copy(alpha = 0.10f),
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun SwipeToPlayNextRow(
     accent: Color,
     onPlayNext: () -> Unit,
@@ -1451,20 +1502,26 @@ private fun SwipeToPlayNextRow(
         enableDismissFromStartToEnd = true,
         enableDismissFromEndToStart = false,
         backgroundContent = {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(accent.copy(alpha = 0.24f))
-                    .padding(horizontal = 18.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+            // Only reveal "Play Next" while actively dragging right — NEVER bleed behind resting rows!
+            val isSwipingRight = dismissState.dismissDirection == SwipeToDismissBoxValue.StartToEnd &&
+                dismissState.progress > 0.02f &&
+                dismissState.progress < 1f
+            if (isSwipingRight) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(accent.copy(alpha = 0.22f).compositeOver(Color(0xFF0E0E15)))
+                        .padding(horizontal = 18.dp),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
-                    Icon(Icons.Rounded.QueuePlayNext, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
-                    Text("Play Next", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = accent)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.QueuePlayNext, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+                        Text("Play Next", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = accent)
+                    }
                 }
             }
         },
@@ -1524,9 +1581,15 @@ private fun TrackRow(
     isPlaying: Boolean = true,
     trailingContent: (@Composable () -> Unit)? = null,
 ) {
+    val rowBg = if (isActive) {
+        accent.copy(alpha = 0.16f).compositeOver(Color(0xFF14141E))
+    } else {
+        Color(0xFF14141E)
+    }
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = if (isActive) accent.copy(alpha = 0.16f) else Color(0xFF14141E),
+        color = rowBg,
+        border = if (isActive) BorderStroke(1.dp, accent.copy(alpha = 0.24f)) else null,
         contentColor = Color(0xFFF3F2F8),
         modifier = Modifier
             .fillMaxWidth()
@@ -1742,9 +1805,11 @@ private fun MiniPlayerBar(
 ) {
     val rawProgress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     val progress by animateFloatAsState(targetValue = rawProgress, animationSpec = tween(220), label = "mini_prog")
+    val miniBg = accent.copy(alpha = 0.15f).compositeOver(Color(0xFF151520))
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = tint.copy(alpha = 0.55f),
+        color = miniBg,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.22f)),
         contentColor = Color(0xFFF3F2F8),
         modifier = Modifier
             .fillMaxWidth()
@@ -1832,7 +1897,6 @@ private fun NowPlayingScreen(
     onOpenSleepTimer: () -> Unit,
     onCycleSoundProfile: () -> Unit,
     onToggleFavorite: () -> Unit,
-    onAddToPlaylist: () -> Unit,
     onSaveOffline: () -> Unit,
 ) {
     var isDraggingSeek by remember { mutableStateOf(false) }
@@ -2193,26 +2257,6 @@ private fun NowPlayingScreen(
                                     }
                                 }
                             }
-                            // Subtle top-start codec badge (OPUS / FLAC)
-                            if (shownTrack.codecBadge.isNotBlank()) {
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = Color.Black.copy(alpha = 0.46f),
-                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.12f)),
-                                    modifier = Modifier
-                                        .align(Alignment.TopStart)
-                                        .padding(14.dp),
-                                ) {
-                                    Text(
-                                        text = shownTrack.codecBadge,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.6.sp,
-                                        color = Color.White.copy(alpha = 0.90f),
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    )
-                                }
-                            }
                             // Top-end circular frosted Save Offline button
                             if (shownTrack.isOnline && shownTrack.pageUrl != null) {
                                 Surface(
@@ -2346,17 +2390,6 @@ private fun NowPlayingScreen(
                         modifier = Modifier
                             .size(22.dp)
                             .graphicsLayer { scaleX = favScale; scaleY = favScale },
-                    )
-                }
-                IconButton(
-                    onClick = onAddToPlaylist,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.PlaylistAdd,
-                        contentDescription = "Add to Playlist",
-                        tint = Color.White.copy(alpha = 0.82f),
-                        modifier = Modifier.size(23.dp),
                     )
                 }
                 IconButton(
@@ -2846,12 +2879,14 @@ private fun SleepTimerSheetContent(
     sleepTimer: SleepTimerState,
     crossfadeSecs: Int,
     skipSilence: Boolean,
+    hasCurrentTrack: Boolean,
     accent: Color,
     onSelectMinutes: (Int) -> Unit,
     onSelectEndOfTrack: () -> Unit,
     onCancelTimer: () -> Unit,
     onCycleCrossfade: () -> Unit,
     onToggleSkipSilence: () -> Unit,
+    onAddCurrentToPlaylist: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -2876,6 +2911,25 @@ private fun SleepTimerSheetContent(
             )
         }
         HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+        if (hasCurrentTrack) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFF1B1B28),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onAddCurrentToPlaylist),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+                    Text("Add Current Track to Playlist", fontWeight = FontWeight.SemiBold, color = Color.White)
+                }
+            }
+        }
         // Crossfade & Skip Silence quick toggles
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2984,6 +3038,8 @@ private fun QueueSheetContent(
             FilterChip(
                 selected = radioEnabled,
                 onClick = onToggleRadio,
+                colors = surChipColors(accent),
+                border = surChipBorder(radioEnabled, accent),
                 leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp)) },
                 label = { Text("Auto-Radio") },
             )

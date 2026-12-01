@@ -35,12 +35,19 @@ data class SurTrack(
     val isDownloaded: Boolean = false,
 ) {
     val subtitle: String
-        get() = when {
-            artist.isNotBlank() && album.isNotBlank() -> "$artist · $album"
-            artist.isNotBlank() -> artist
-            album.isNotBlank() -> album
-            isOnline -> "Online Stream"
-            else -> ""
+        get() {
+            val cleanAlbum = album.trim()
+            val redundantAlbum = cleanAlbum.isBlank() ||
+                cleanAlbum.equals("Sur", ignoreCase = true) ||
+                cleanAlbum.equals(title.trim(), ignoreCase = true) ||
+                (title.length >= 10 && cleanAlbum.startsWith(title.take(10), ignoreCase = true))
+            return when {
+                artist.isNotBlank() && !redundantAlbum -> "$artist · $cleanAlbum"
+                artist.isNotBlank() -> artist
+                !redundantAlbum -> cleanAlbum
+                isOnline -> "Online Stream"
+                else -> ""
+            }
         }
 }
 
