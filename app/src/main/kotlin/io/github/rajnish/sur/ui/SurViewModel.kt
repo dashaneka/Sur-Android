@@ -23,6 +23,8 @@ import io.github.rajnish.sur.data.SurCollectionStore
 import io.github.rajnish.sur.data.SurNowPlayingHandoff
 import io.github.rajnish.sur.data.SurSyncServer
 import io.github.rajnish.sur.data.SurSyncServerState
+import io.github.rajnish.sur.data.SurUpdateUiState
+import io.github.rajnish.sur.data.SurUpdater
 import io.github.rajnish.sur.data.YouTubeRepository
 import io.github.rajnish.sur.model.LyricsResult
 import io.github.rajnish.sur.model.SleepTimerState
@@ -84,6 +86,7 @@ data class SurUiState(
     val mostPlayed: List<SurPlayStat> = emptyList(),
     val searchQuery: String = "",
     val searchSuggestions: List<String> = emptyList(),
+    val recentSearches: List<String> = emptyList(),
     val searchResults: List<SurSearchResult> = emptyList(),
     val isSearching: Boolean = false,
     val isLoadingMoreSearch: Boolean = false,
@@ -92,6 +95,7 @@ data class SurUiState(
     val importedPlaylist: SurPlaylistImport? = null,
     val isImportingPlaylist: Boolean = false,
     val syncServerState: SurSyncServerState = SurSyncServerState(),
+    val updateState: SurUpdateUiState = SurUpdateUiState(),
     val downloadProgress: Map<String, Float> = emptyMap(),
     val savedUrls: Set<String> = emptySet(),
     val lyrics: LyricsResult = LyricsResult(),
@@ -139,7 +143,17 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     private var lastTrackId: String? = null
     private var lastHistoryVersion: Int = -1
 
+    private val searchPrefs by lazy {
+        appContext.getSharedPreferences("sur_search_prefs", android.content.Context.MODE_PRIVATE)
+    }
+
     init {
+        _uiState.update {
+            it.copy(
+                recentSearches = loadRecentSearches(),
+                updateState = SurUpdateUiState(currentVersion = SurUpdater.currentVersionName(appContext)),
+            )
+        }
         connectPlaybackService()
         observePlaybackHub()
         refreshLibrary()
@@ -631,6 +645,9 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
             importPlaylistUrl(q)
             return
         }
+        if (!SurFormatters.looksLikeUrl(q)) {
+            recordRecentSearch(q)
+        }
         _uiState.update {
             it.copy(
                 searchQuery = q,
@@ -673,6 +690,149 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+        }
+    }
+
+    private fun loadRecentSearches(): List<String> {
+        val raw = searchPrefs.getString("recent_queries", "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        return raw.split('\u001F').map { it.trim() }.filter { it.isNotEmpty() }.take(8)
+    }
+
+    private fun saveRecentSearches(items: List<String>) {
+        val clean = items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(8)
+        searchPrefs.edit().putString("recent_queries", clean.joinToString("\u001F")).apply()
+        _uiState.update { it.copy(recentSearches = clean) }
+    }
+
+    private fun recordRecentSearch(query: String) {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        val updated = listOf(clean) + _uiState.value.recentSearches.filterNot { it.equals(clean, ignoreCase = true) }
+        saveRecentSearches(updated)
+    }
+
+    fun removeRecentSearch(query: String) {
+        saveRecentSearches(_uiState.value.recentSearches.filterNot { it.equals(query, ignoreCase = true) })
+    }
+
+    fun clearRecentSearches() {
+        saveRecentSearches(emptyList())
+    }
+
+    fun checkForAppUpdate() {
+        if (_uiState.value.updateState.isChecking || _uiState.value.updateState.isDownloading) return
+        val current = SurUpdater.currentVersionName(appContext)
+        _uiState.update {
+            it.copy(
+                updateState = it.updateState.copy(
+                    currentVersion = current,
+                    isChecking = true,
+                    error = null,
+                    statusMessage = "Checking GitHub Releases…",
+                ),
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val info = SurUpdater.checkForUpdate(appContext)
+                _uiState.update {
+                    it.copy(
+                        updateState = SurUpdateUiState(
+                            currentVersion = current,
+                            isChecking = false,
+                            info = info,
+                            statusMessage = if (info.isUpdateAvailable) {
+                                "Update available: v${info.latestVersion}"
+                            } else {
+                                "You're up to date (v$current)"
+                            },
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            isChecking = false,
+                            statusMessage = null,
+                            error = e.message ?: "Unable to check for updates",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val info = _uiState.value.updateState.info ?: return
+        val apkUrl = info.apkUrl
+        if (apkUrl.isNullOrBlank()) {
+            postMessage("No APK asset attached to v${info.latestVersion}")
+            return
+        }
+        if (_uiState.value.updateState.isDownloading) return
+        _uiState.update {
+            it.copy(
+                updateState = it.updateState.copy(
+                    isDownloading = true,
+                    downloadProgress = 0.02f,
+                    error = null,
+                    statusMessage = "Downloading Sur v${info.latestVersion}…",
+                ),
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val apkFile = SurUpdater.downloadApk(
+                    context = appContext,
+                    apkUrl = apkUrl,
+                    onProgress = { pct ->
+                        _uiState.update { st ->
+                            st.copy(updateState = st.updateState.copy(downloadProgress = pct))
+                        }
+                    },
+                )
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            statusMessage = "Opening Android installer…",
+                        ),
+                    )
+                }
+                SurUpdater.launchInstaller(appContext, apkFile)
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            isDownloading = false,
+                            downloadProgress = 0f,
+                            statusMessage = null,
+                            error = e.message ?: "Update download failed",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearAppCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            SurLocalArtwork.trimMemory()
+            var freedBytes = 0L
+            listOf("sur_art_cache", "updates").forEach { name ->
+                val dir = java.io.File(appContext.cacheDir, name)
+                if (dir.exists()) {
+                    dir.walkBottomUp().forEach { f ->
+                        if (f.isFile) freedBytes += f.length()
+                        f.delete()
+                    }
+                }
+            }
+            val mb = String.format(java.util.Locale.US, "%.1f MB", freedBytes / (1024.0 * 1024.0))
+            postMessage("Cleared image & update cache ($mb freed)")
         }
     }
 

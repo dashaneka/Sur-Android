@@ -93,9 +93,11 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -107,6 +109,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
@@ -177,6 +180,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import io.github.rajnish.sur.R
 import io.github.rajnish.sur.data.SurSyncServerState
+import io.github.rajnish.sur.data.SurUpdateUiState
 import io.github.rajnish.sur.model.LyricsResult
 import io.github.rajnish.sur.model.SleepTimerState
 import io.github.rajnish.sur.model.SurFormatters
@@ -210,7 +214,7 @@ fun SurApp(
     var showLyrics by rememberSaveable { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
-    var showSyncSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
     var playlistPickerTrack by remember { mutableStateOf<SurTrack?>(null) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var pendingTrackForNewPlaylist by remember { mutableStateOf<SurTrack?>(null) }
@@ -230,7 +234,7 @@ fun SurApp(
         }
     }
 
-    val anyModalOpen = showQueueSheet || showSleepSheet || showSyncSheet ||
+    val anyModalOpen = showQueueSheet || showSleepSheet || showSettingsSheet ||
         playlistPickerTrack != null || state.importedPlaylist != null
 
     // Back navigation priority: Modals -> Lyrics -> Now Playing -> Library tab -> Exit
@@ -245,7 +249,7 @@ fun SurApp(
     }
     BackHandler(enabled = showQueueSheet) { showQueueSheet = false }
     BackHandler(enabled = showSleepSheet) { showSleepSheet = false }
-    BackHandler(enabled = showSyncSheet) { showSyncSheet = false }
+    BackHandler(enabled = showSettingsSheet) { showSettingsSheet = false }
     BackHandler(enabled = playlistPickerTrack != null) { playlistPickerTrack = null }
     BackHandler(enabled = state.importedPlaylist != null) { viewModel.dismissImportedPlaylist() }
 
@@ -354,7 +358,7 @@ fun SurApp(
                             },
                             onDeletePlaylist = viewModel::deletePlaylist,
                             onRemoveFromPlaylist = viewModel::removeTrackFromPlaylist,
-                            onOpenSync = { showSyncSheet = true },
+                            onOpenSettings = { showSettingsSheet = true },
                             onOpenSearch = { selectedTab = 1 },
                             onPickFiles = onPickFiles,
                             onRefresh = viewModel::refreshLibrary,
@@ -368,6 +372,8 @@ fun SurApp(
                             onSearch = { viewModel.runOnlineSearch() },
                             onSelectSuggestion = viewModel::selectSearchSuggestion,
                             onFillSuggestion = viewModel::fillSearchSuggestion,
+                            onRemoveRecentSearch = viewModel::removeRecentSearch,
+                            onClearRecentSearches = viewModel::clearRecentSearches,
                             onLoadMore = viewModel::loadMoreSearchResults,
                             onPlay = { res ->
                                 viewModel.playSearchResult(res)
@@ -513,18 +519,30 @@ fun SurApp(
             }
         }
 
-        if (showSyncSheet) {
+        if (showSettingsSheet) {
             val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ModalBottomSheet(
-                onDismissRequest = { showSyncSheet = false },
+                onDismissRequest = { showSettingsSheet = false },
                 sheetState = sheetState,
                 containerColor = Color(0xFF14141E),
                 contentColor = Color(0xFFF3F2F8),
             ) {
-                DesktopSyncSheetContent(
+                SettingsSheetContent(
+                    updateState = state.updateState,
+                    soundProfile = state.soundProfile,
+                    crossfadeSecs = state.crossfadeSecs,
+                    skipSilence = state.skipSilence,
+                    radioEnabled = state.radioEnabled,
                     syncState = state.syncServerState,
                     accent = accent,
-                    onToggleServer = viewModel::toggleSyncServer,
+                    onCheckUpdate = viewModel::checkForAppUpdate,
+                    onDownloadUpdate = viewModel::downloadAndInstallUpdate,
+                    onCycleSoundProfile = viewModel::cycleSoundProfile,
+                    onCycleCrossfade = viewModel::cycleCrossfade,
+                    onToggleSkipSilence = viewModel::toggleSkipSilence,
+                    onToggleRadio = viewModel::toggleRadio,
+                    onToggleSyncServer = viewModel::toggleSyncServer,
+                    onClearCache = viewModel::clearAppCache,
                 )
             }
         }
@@ -623,7 +641,7 @@ private fun LibraryTab(
     onCreatePlaylist: () -> Unit,
     onDeletePlaylist: (String) -> Unit,
     onRemoveFromPlaylist: (String, String) -> Unit,
-    onOpenSync: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenSearch: () -> Unit,
     onPickFiles: () -> Unit,
     onRefresh: () -> Unit,
@@ -641,7 +659,9 @@ private fun LibraryTab(
     ) {
         item {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -651,18 +671,18 @@ private fun LibraryTab(
                     color = Color.White,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onOpenSync) {
-                    Icon(
-                        Icons.Rounded.Devices,
-                        contentDescription = "Sync with Desktop Sur",
-                        tint = if (state.syncServerState.running) accent else Color.White,
-                    )
-                }
                 IconButton(onClick = onPickFiles) {
                     Icon(Icons.Rounded.FolderOpen, contentDescription = "Open Music Files", tint = Color.White)
                 }
                 IconButton(onClick = onRefresh) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Library", tint = Color.White)
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(
+                        Icons.Rounded.Settings,
+                        contentDescription = "Settings & Updates",
+                        tint = if (state.syncServerState.running || state.updateState.info?.isUpdateAvailable == true) accent else Color.White,
+                    )
                 }
             }
         }
@@ -953,26 +973,13 @@ private fun LibraryTab(
             val favTracks = state.favorites.map { it.toTrack() }
             if (favTracks.isEmpty()) {
                 item {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = Color(0xFF151520),
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(22.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(Icons.Rounded.FavoriteBorder, contentDescription = null, tint = accent, modifier = Modifier.size(34.dp))
-                            Text("No Favorites Yet", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "Tap the heart on Now Playing to save your favorite tracks here.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                    }
+                    SurEmptyStateCard(
+                        icon = Icons.Rounded.FavoriteBorder,
+                        title = "No Favorites Yet",
+                        subtitle = "Tap the heart on Now Playing to save your favorite songs here.",
+                        accent = accent,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                 }
             } else {
                 item {
@@ -1036,26 +1043,12 @@ private fun LibraryTab(
             }
             if (state.playlists.isEmpty()) {
                 item {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = Color(0xFF151520),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(22.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = accent, modifier = Modifier.size(34.dp))
-                            Text("No Custom Playlists Yet", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "Create a playlist here or paste/share any YouTube playlist link to import it in one tap.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                    }
+                    SurEmptyStateCard(
+                        icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        title = "No Custom Playlists Yet",
+                        subtitle = "Create a playlist here or share any YouTube playlist straight to Sur.",
+                        accent = accent,
+                    )
                 }
             } else {
                 itemsIndexed(state.playlists, key = { _, p -> p.id }) { _, pl ->
@@ -1132,10 +1125,12 @@ private fun LibraryTab(
             val topTracks = state.mostPlayed.map { it.track.toTrack() }
             if (topTracks.isEmpty()) {
                 item {
-                    Text(
-                        text = "Your most played songs will automatically appear here as you listen.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 24.dp),
+                    SurEmptyStateCard(
+                        icon = Icons.Rounded.MusicNote,
+                        title = "No Most Played Yet",
+                        subtitle = "Your top tracks will appear here automatically as you listen.",
+                        accent = accent,
+                        modifier = Modifier.padding(top = 8.dp),
                     )
                 }
             } else {
@@ -1212,10 +1207,12 @@ private fun LibraryTab(
                 }
             } else if (state.deviceTracks.isEmpty()) {
                 item {
-                    Text(
-                        text = "No local audio files found on device.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 24.dp),
+                    SurEmptyStateCard(
+                        icon = Icons.Rounded.FolderOpen,
+                        title = "No Local Audio Found",
+                        subtitle = "Add music files to your device or tap the folder icon above to open tracks.",
+                        accent = accent,
+                        modifier = Modifier.padding(top = 8.dp),
                     )
                 }
             } else {
@@ -1259,6 +1256,8 @@ private fun SearchTab(
     onSearch: () -> Unit,
     onSelectSuggestion: (String) -> Unit,
     onFillSuggestion: (String) -> Unit,
+    onRemoveRecentSearch: (String) -> Unit,
+    onClearRecentSearches: () -> Unit,
     onLoadMore: () -> Unit,
     onPlay: (SurSearchResult) -> Unit,
     onPlayNext: (SurSearchResult) -> Unit,
@@ -1290,12 +1289,14 @@ private fun SearchTab(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = "Search Online",
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
                 modifier = Modifier.weight(1f),
@@ -1317,7 +1318,7 @@ private fun SearchTab(
             shape = RoundedCornerShape(16.dp),
             placeholder = {
                 Text(
-                    "Search YouTube or paste Song / Playlist URL…",
+                    "Search songs, artists, or URL",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1424,28 +1425,91 @@ private fun SearchTab(
         }
 
         if (state.searchResults.isEmpty() && !state.isSearching && state.searchError == null && state.searchSuggestions.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (state.recentSearches.isNotEmpty() && state.searchQuery.isBlank()) {
                 Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(horizontal = 16.dp),
                 ) {
-                    Icon(
-                        Icons.Rounded.Public,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.size(44.dp),
-                    )
-                    Text(
-                        text = "Search any song, artist, or YouTube / Playlist URL",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
-                    Text(
-                        text = "Swipe right on any track to Play Next · Share from YouTube",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                        textAlign = TextAlign.Center,
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Recent Searches",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.78f),
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onClearRecentSearches) {
+                            Text("Clear", color = accent)
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFF151520),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.07f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                            state.recentSearches.forEachIndexed { idx, recent ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            keyboard?.hide()
+                                            onSelectSuggestion(recent)
+                                        }
+                                        .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.History,
+                                        contentDescription = null,
+                                        tint = Color.White.copy(alpha = 0.52f),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = recent,
+                                        color = Color.White.copy(alpha = 0.90f),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(
+                                        onClick = { onRemoveRecentSearch(recent) },
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Close,
+                                            contentDescription = "Remove",
+                                            tint = Color.White.copy(alpha = 0.45f),
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                                if (idx < state.recentSearches.lastIndex) {
+                                    HorizontalDivider(
+                                        color = Color.White.copy(alpha = 0.05f),
+                                        modifier = Modifier.padding(horizontal = 14.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize().padding(bottom = 48.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SurEmptyStateCard(
+                        icon = Icons.Rounded.Public,
+                        title = "Search Songs, Artists & Playlists",
+                        subtitle = "Paste a YouTube link, share straight to Sur, or swipe right on any song to Play Next.",
+                        accent = accent,
                     )
                 }
             }
@@ -1528,12 +1592,14 @@ private fun HistoryTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = "History",
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
                 modifier = Modifier.weight(1f),
@@ -1571,8 +1637,13 @@ private fun HistoryTab(
 
         if (mode == 0) {
             if (state.historyItems.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("No recent tracks yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Box(modifier = Modifier.fillMaxSize().padding(bottom = 48.dp), contentAlignment = Alignment.Center) {
+                    SurEmptyStateCard(
+                        icon = Icons.Rounded.History,
+                        title = "No Recent Tracks Yet",
+                        subtitle = "Songs you stream or play from your library will appear here.",
+                        accent = accent,
+                    )
                 }
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1601,8 +1672,13 @@ private fun HistoryTab(
             }
         } else {
             if (state.downloadedTracks.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("No downloaded tracks in Music/Sur yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Box(modifier = Modifier.fillMaxSize().padding(bottom = 48.dp), contentAlignment = Alignment.Center) {
+                    SurEmptyStateCard(
+                        icon = Icons.Rounded.Download,
+                        title = "No Downloaded Tracks Yet",
+                        subtitle = "Tap the download icon on any online song to save it offline to Music/Sur.",
+                        accent = accent,
+                    )
                 }
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3076,10 +3152,14 @@ private fun SyncedLyricsPanel(
             }
 
             else -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Rounded.Lyrics, contentDescription = null, tint = Color.White.copy(alpha = 0.4f), modifier = Modifier.size(36.dp))
-                        Text("No lyrics found for this track", color = Color.White.copy(alpha = 0.6f))
+                        Text(
+                            text = "No lyrics found for this track",
+                            color = Color.White.copy(alpha = 0.6f),
+                            textAlign = TextAlign.Center,
+                        )
                     }
                 }
             }
@@ -3306,61 +3386,264 @@ private fun QueueSheetContent(
 }
 
 @Composable
-private fun DesktopSyncSheetContent(
+private fun SurEmptyStateCard(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xFF151520),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.06f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = accent.copy(alpha = 0.85f),
+                modifier = Modifier.size(34.dp),
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                lineHeight = 18.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsSheetContent(
+    updateState: SurUpdateUiState,
+    soundProfile: SurSoundProfile,
+    crossfadeSecs: Int,
+    skipSilence: Boolean,
+    radioEnabled: Boolean,
     syncState: SurSyncServerState,
     accent: Color,
-    onToggleServer: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onCycleSoundProfile: () -> Unit,
+    onCycleCrossfade: () -> Unit,
+    onToggleSkipSilence: () -> Unit,
+    onToggleRadio: () -> Unit,
+    onToggleSyncServer: () -> Unit,
+    onClearCache: () -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp)
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Icon(Icons.Rounded.Devices, contentDescription = null, tint = accent)
+            Icon(Icons.Rounded.Settings, contentDescription = null, tint = accent)
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text("Sync with Desktop Sur", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text("Settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text(
-                    "Local Wi-Fi sync for Favorites, Playlists, History & live Handoff",
+                    "Sur v${updateState.currentVersion.ifBlank { "1.2.3" }}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Switch(checked = syncState.running, onCheckedChange = { onToggleServer() })
         }
         HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-        if (syncState.running) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = Color(0xFF1B1B28),
-                border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
-                modifier = Modifier.fillMaxWidth(),
+
+        // 1. In-App Updates Card (GitHub Releases)
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF1B1B28),
+            border = BorderStroke(
+                1.dp,
+                if (updateState.info?.isUpdateAvailable == true) accent.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.07f),
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text("CONNECTED ON LOCAL WI-FI", style = MaterialTheme.typography.labelSmall, color = accent, letterSpacing = 1.sp)
-                    Text(
-                        text = syncState.url,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("App Updates", fontWeight = FontWeight.Bold, color = Color.White)
+                        Text(
+                            text = updateState.error
+                                ?: updateState.statusMessage
+                                ?: "Installed: v${updateState.currentVersion.ifBlank { "1.2.3" }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when {
+                                updateState.error != null -> MaterialTheme.colorScheme.error
+                                updateState.info?.isUpdateAvailable == true -> accent
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                    if (updateState.isChecking) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = accent)
+                    }
+                }
+                if (updateState.isDownloading) {
+                    LinearProgressIndicator(
+                        progress = { updateState.downloadProgress.coerceIn(0.02f, 1f) },
+                        color = accent,
+                        trackColor = Color.White.copy(alpha = 0.14f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp)),
                     )
+                }
+                val info = updateState.info
+                if (info != null && info.isUpdateAvailable) {
+                    val sizeMb = if (info.apkSizeBytes > 0L) {
+                        String.format(java.util.Locale.US, " · %.1f MB", info.apkSizeBytes / (1024.0 * 1024.0))
+                    } else {
+                        ""
+                    }
+                    if (info.notes.isNotBlank()) {
+                        Text(
+                            text = info.notes.lines().filter { it.isNotBlank() }.take(4).joinToString("\n"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.78f),
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Button(
+                        onClick = onDownloadUpdate,
+                        enabled = !updateState.isDownloading,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0F)),
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (updateState.isDownloading) {
+                                "Downloading ${(updateState.downloadProgress * 100).roundToInt()}%…"
+                            } else {
+                                "Download & Install v${info.latestVersion}$sizeMb"
+                            },
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onCheckUpdate,
+                        enabled = !updateState.isChecking && !updateState.isDownloading,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Check for Updates")
+                    }
+                }
+            }
+        }
+
+        // 2. Audio & Playback Settings Card
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF1B1B28),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.07f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("AUDIO & PLAYBACK", style = MaterialTheme.typography.labelSmall, color = accent, letterSpacing = 1.sp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onCycleSoundProfile)
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Sound Profile", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    Text(soundProfile.label, color = accent, fontWeight = FontWeight.SemiBold)
+                }
+                HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onCycleCrossfade)
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Crossfade", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    Text(if (crossfadeSecs > 0) "${crossfadeSecs}s" else "Off", color = accent, fontWeight = FontWeight.SemiBold)
+                }
+                HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Skip Silence", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    Switch(checked = skipSilence, onCheckedChange = { onToggleSkipSilence() })
+                }
+                HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Auto-Radio Up Next", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    Switch(checked = radioEnabled, onCheckedChange = { onToggleRadio() })
+                }
+            }
+        }
+
+        // 3. Sync with Desktop Sur Card
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF1B1B28),
+            border = BorderStroke(
+                1.dp,
+                if (syncState.running) accent.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.07f),
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.Devices, contentDescription = null, tint = accent, modifier = Modifier.size(21.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Sync with Desktop Sur", fontWeight = FontWeight.Bold, color = Color.White)
+                        Text(
+                            "Local Wi-Fi sync & handoff",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = syncState.running, onCheckedChange = { onToggleSyncServer() })
+                }
+                if (syncState.running) {
                     Text(
-                        text = "Pairing PIN: ${syncState.pin}",
-                        style = MaterialTheme.typography.titleLarge,
+                        text = "${syncState.url} · PIN: ${syncState.pin}",
+                        style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold,
                         color = accent,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Run in Desktop Sur or terminal:",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.6f),
                     )
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -3370,7 +3653,7 @@ private fun DesktopSyncSheetContent(
                         Text(
                             text = "sur --sync ${syncState.url} --pin ${syncState.pin}",
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.92f),
+                            color = Color.White.copy(alpha = 0.90f),
                             modifier = Modifier.padding(10.dp),
                         )
                     }
@@ -3379,13 +3662,18 @@ private fun DesktopSyncSheetContent(
                     }
                 }
             }
-        } else {
-            Text(
-                text = "Turn on the switch above to start a PIN-protected local Wi-Fi bridge between your Galaxy S24 and Linux Desktop Sur.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
+
+        // 4. Storage & Memory Card
+        FilledTonalButton(
+            onClick = onClearCache,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Clear Image & Update Cache")
+        }
+
         Spacer(Modifier.height(16.dp))
     }
 }

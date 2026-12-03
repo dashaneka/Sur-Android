@@ -20,8 +20,8 @@ android {
     applicationId = "io.github.rajnish.sur"
     minSdk = 26
     targetSdk = 36
-    versionCode = 14
-    versionName = "1.2.2"
+    versionCode = 15
+    versionName = "1.2.3"
   }
 
   signingConfigs {
