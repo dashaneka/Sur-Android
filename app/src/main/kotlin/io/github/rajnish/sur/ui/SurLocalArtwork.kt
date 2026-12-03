@@ -19,12 +19,16 @@ import androidx.compose.ui.graphics.toArgb
 import coil.ImageLoader
 import coil.decode.DataSource
 import coil.decode.ImageSource
+import coil.disk.DiskCache
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
 import coil.fetch.SourceResult
+import coil.memory.MemoryCache
 import coil.request.Options
 import io.github.rajnish.sur.R
+import io.github.rajnish.sur.data.YouTubeRepository
 import okio.Buffer
+import java.io.File
 import java.io.IOException
 import kotlin.math.abs
 
@@ -123,6 +127,19 @@ object SurLocalArtwork {
         sharedLoader?.let { return it }
         return synchronized(this) {
             sharedLoader ?: ImageLoader.Builder(context.applicationContext)
+                .okHttpClient { YouTubeRepository.sharedHttpClient }
+                .allowRgb565(true)
+                .memoryCache {
+                    MemoryCache.Builder(context.applicationContext)
+                        .maxSizePercent(0.10)
+                        .build()
+                }
+                .diskCache {
+                    DiskCache.Builder()
+                        .directory(File(context.applicationContext.cacheDir, "sur_art_cache"))
+                        .maxSizeBytes(24L * 1024L * 1024L)
+                        .build()
+                }
                 .components {
                     add(EmbeddedAudioArtFetcher.Factory(context.applicationContext))
                 }
@@ -131,13 +148,30 @@ object SurLocalArtwork {
         }
     }
 
+    fun trimMemory() {
+        sharedLoader?.memoryCache?.clear()
+        cachedVinylBitmap = null
+    }
+
     fun heroBitmap(context: Context): Bitmap? {
         if (!loaded) {
             synchronized(this) {
                 if (!loaded) {
                     val bmp = runCatching {
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                         context.applicationContext.assets.open(HERO_ASSET_PATH).use { stream ->
-                            BitmapFactory.decodeStream(stream)
+                            BitmapFactory.decodeStream(stream, null, bounds)
+                        }
+                        var sample = 1
+                        while (bounds.outWidth / sample > 960 || bounds.outHeight / sample > 960) {
+                            sample *= 2
+                        }
+                        val opts = BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                        }
+                        context.applicationContext.assets.open(HERO_ASSET_PATH).use { stream ->
+                            BitmapFactory.decodeStream(stream, null, opts)
                         }
                     }.getOrNull()
                     cachedBitmap = bmp

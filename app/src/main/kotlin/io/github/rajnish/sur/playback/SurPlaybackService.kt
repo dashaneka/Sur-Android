@@ -434,18 +434,19 @@ class SurPlaybackService : MediaSessionService() {
             baseDataSourceFactory
         }
 
-        // Ultra-fast start (200ms!) & instant seek resume (250ms!) + deep 5-min forward / 3-min back buffer
+        // Ultra-fast start (200ms) & seek resume (250ms) with lean 8 MB RAM cap (full track lives on disk SimpleCache!)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 60_000,
-                /* maxBufferMs = */ 300_000,
+                /* minBufferMs = */ 25_000,
+                /* maxBufferMs = */ 90_000,
                 /* bufferForPlaybackMs = */ 200,
                 /* bufferForPlaybackAfterRebufferMs = */ 250,
             )
             .setBackBuffer(
-                /* backBufferDurationMs = */ 180_000,
-                /* retainBackBufferFromKeyframe = */ true,
+                /* backBufferDurationMs = */ 30_000,
+                /* retainBackBufferFromKeyframe = */ false,
             )
+            .setTargetBufferBytes(8 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 

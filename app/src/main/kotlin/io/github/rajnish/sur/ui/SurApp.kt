@@ -14,10 +14,12 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -82,6 +84,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
@@ -127,6 +130,7 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -140,11 +144,14 @@ import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
@@ -359,6 +366,9 @@ fun SurApp(
                             accent = accent,
                             onQueryChange = viewModel::onSearchQueryChanged,
                             onSearch = { viewModel.runOnlineSearch() },
+                            onSelectSuggestion = viewModel::selectSearchSuggestion,
+                            onFillSuggestion = viewModel::fillSearchSuggestion,
+                            onLoadMore = viewModel::loadMoreSearchResults,
                             onPlay = { res ->
                                 viewModel.playSearchResult(res)
                             },
@@ -397,11 +407,20 @@ fun SurApp(
             }
         }
 
-        // Full-screen opaque Now Playing overlay with swipe-down collapse, swipe-art skip & double-tap seek
+        // Full-screen opaque Now Playing overlay with silky spring enter/exit
         AnimatedVisibility(
             visible = showNowPlaying && state.currentTrack != null,
-            enter = slideInVertically(initialOffsetY = { it }),
-            exit = slideOutVertically(targetOffsetY = { it }),
+            enter = slideInVertically(
+                animationSpec = spring(
+                    dampingRatio = 0.90f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+                initialOffsetY = { it },
+            ) + fadeIn(tween(180)),
+            exit = slideOutVertically(
+                animationSpec = tween(220),
+                targetOffsetY = { it },
+            ) + fadeOut(tween(170)),
         ) {
             state.currentTrack?.let { track ->
                 NowPlayingScreen(
@@ -1238,25 +1257,57 @@ private fun SearchTab(
     accent: Color,
     onQueryChange: (String) -> Unit,
     onSearch: () -> Unit,
+    onSelectSuggestion: (String) -> Unit,
+    onFillSuggestion: (String) -> Unit,
+    onLoadMore: () -> Unit,
     onPlay: (SurSearchResult) -> Unit,
     onPlayNext: (SurSearchResult) -> Unit,
     onAddQueue: (SurSearchResult) -> Unit,
     onDownload: (SurSearchResult) -> Unit,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
+    val listState = rememberLazyListState()
+
+    // Trigger infinite-scroll pagination automatically when user scrolls within 5 items of the bottom
+    val shouldLoadMore by remember(state.searchResults.size, state.hasMoreSearchResults, state.isLoadingMoreSearch) {
+        derivedStateOf {
+            if (!state.hasMoreSearchResults || state.isLoadingMoreSearch || state.searchResults.isEmpty()) {
+                false
+            } else {
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= state.searchResults.lastIndex - 5
+            }
+        }
+    }
+    LaunchedEffect(shouldLoadMore) {
+        if (shouldLoadMore) onLoadMore()
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 18.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = "Search Online",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            color = Color.White,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Search Online",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                modifier = Modifier.weight(1f),
+            )
+            if (state.searchResults.isNotEmpty()) {
+                Text(
+                    text = "${state.searchResults.size} results",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.56f),
+                )
+            }
+        }
 
         OutlinedTextField(
             value = state.searchQuery,
@@ -1297,6 +1348,73 @@ private fun SearchTab(
             ),
         )
 
+        // YouTube-style live autocomplete suggestions dropdown while typing
+        AnimatedVisibility(
+            visible = state.searchSuggestions.isNotEmpty(),
+            enter = expandVertically(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMedium,
+                ),
+            ) + fadeIn(tween(140)),
+            exit = shrinkVertically(tween(130)) + fadeOut(tween(100)),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFF151520),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.09f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                    state.searchSuggestions.forEachIndexed { idx, suggestion ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    keyboard?.hide()
+                                    onSelectSuggestion(suggestion)
+                                }
+                                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.55f),
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = suggestion,
+                                color = Color.White.copy(alpha = 0.92f),
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = { onFillSuggestion(suggestion) },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.NorthWest,
+                                    contentDescription = "Fill search",
+                                    tint = Color.White.copy(alpha = 0.55f),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        if (idx < state.searchSuggestions.lastIndex) {
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.05f),
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (state.searchError != null) {
             Text(
                 text = state.searchError,
@@ -1305,9 +1423,13 @@ private fun SearchTab(
             )
         }
 
-        if (state.searchResults.isEmpty() && !state.isSearching && state.searchError == null) {
+        if (state.searchResults.isEmpty() && !state.isSearching && state.searchError == null && state.searchSuggestions.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                ) {
                     Icon(
                         Icons.Rounded.Public,
                         contentDescription = null,
@@ -1317,33 +1439,70 @@ private fun SearchTab(
                     Text(
                         text = "Search any song, artist, or YouTube / Playlist URL",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
                     )
                     Text(
                         text = "Swipe right on any track to Play Next · Share from YouTube",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        textAlign = TextAlign.Center,
                     )
                 }
             }
-        } else {
+        } else if (state.searchResults.isNotEmpty()) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 16.dp),
+                contentPadding = PaddingValues(bottom = 18.dp),
             ) {
                 itemsIndexed(state.searchResults, key = { i, r -> "${r.pageUrl}:$i" }) { _, res ->
                     val progress = state.downloadProgress[res.pageUrl]
                     val isSaved = res.pageUrl in state.savedUrls
-                    SwipeToPlayNextRow(accent = accent, onPlayNext = { onPlayNext(res) }) {
-                        SearchResultRow(
-                            result = res,
-                            downloadProgress = progress,
-                            isSaved = isSaved,
-                            accent = accent,
-                            onPlay = { onPlay(res) },
-                            onAddQueue = { onAddQueue(res) },
-                            onDownload = { onDownload(res) },
-                        )
+                    Box(modifier = Modifier.animateItem()) {
+                        SwipeToPlayNextRow(accent = accent, onPlayNext = { onPlayNext(res) }) {
+                            SearchResultRow(
+                                result = res,
+                                downloadProgress = progress,
+                                isSaved = isSaved,
+                                accent = accent,
+                                onPlay = { onPlay(res) },
+                                onAddQueue = { onAddQueue(res) },
+                                onDownload = { onDownload(res) },
+                            )
+                        }
+                    }
+                }
+                if (state.isLoadingMoreSearch || state.hasMoreSearchResults) {
+                    item(key = "load_more_footer") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (state.isLoadingMoreSearch) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = accent,
+                                    )
+                                    Text(
+                                        text = "Loading more results…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.65f),
+                                    )
+                                }
+                            } else {
+                                TextButton(onClick = onLoadMore) {
+                                    Text("Load more results", color = accent, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1581,6 +1740,16 @@ private fun TrackRow(
     isPlaying: Boolean = true,
     trailingContent: (@Composable () -> Unit)? = null,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.985f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessHigh,
+        ),
+        label = "row_scale",
+    )
     val rowBg = if (isActive) {
         accent.copy(alpha = 0.16f).compositeOver(Color(0xFF14141E))
     } else {
@@ -1593,8 +1762,12 @@ private fun TrackRow(
         contentColor = Color(0xFFF3F2F8),
         modifier = Modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -1941,8 +2114,9 @@ private fun NowPlayingScreen(
         track.artworkUri?.takeIf { it.isNotBlank() }?.let { uri ->
             ImageRequest.Builder(context)
                 .data(uri)
-                .memoryCacheKey(uri)
-                .placeholderMemoryCacheKey(uri)
+                .size(320)
+                .memoryCacheKey("bg:$uri")
+                .placeholderMemoryCacheKey("bg:$uri")
                 .crossfade(false)
                 .build()
         }
@@ -2037,12 +2211,18 @@ private fun NowPlayingScreen(
             )
             Spacer(Modifier.height(6.dp))
 
-            // Clean top bar: collapse + subtle status + Sleep / Lyrics / Queue
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+            // Clean top bar: collapse on left, TRUE screen-centered status below pill, compact utility icons on right
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp),
             ) {
-                IconButton(onClick = onCollapse) {
+                IconButton(
+                    onClick = onCollapse,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .size(40.dp),
+                ) {
                     Icon(
                         Icons.Rounded.KeyboardArrowDown,
                         contentDescription = "Collapse",
@@ -2051,7 +2231,7 @@ private fun NowPlayingScreen(
                     )
                 }
                 Column(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.align(Alignment.Center),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
@@ -2062,36 +2242,47 @@ private fun NowPlayingScreen(
                         },
                         style = MaterialTheme.typography.labelMedium,
                         letterSpacing = 1.4.sp,
-                        color = Color.White.copy(alpha = 0.68f),
+                        color = Color.White.copy(alpha = 0.72f),
+                        textAlign = TextAlign.Center,
                     )
                     if (state.sleepTimer.active) {
                         Text(
                             text = "Sleep: ${state.sleepTimer.badgeLabel()}",
                             style = MaterialTheme.typography.labelSmall,
                             color = accent,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
-                IconButton(onClick = onOpenSleepTimer) {
-                    Icon(
-                        Icons.Rounded.Bedtime,
-                        contentDescription = "Sleep Timer",
-                        tint = if (state.sleepTimer.active) accent else Color.White.copy(alpha = 0.80f),
-                    )
-                }
-                IconButton(onClick = onToggleLyrics) {
-                    Icon(
-                        Icons.Rounded.Lyrics,
-                        contentDescription = "Lyrics",
-                        tint = if (showLyrics) accent else Color.White.copy(alpha = 0.80f),
-                    )
-                }
-                IconButton(onClick = onOpenQueue) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.QueueMusic,
-                        contentDescription = "Up Next Queue",
-                        tint = Color.White.copy(alpha = 0.90f),
-                    )
+                Row(
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    IconButton(onClick = onOpenSleepTimer, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.Rounded.Bedtime,
+                            contentDescription = "Sleep & Playback",
+                            tint = if (state.sleepTimer.active) accent else Color.White.copy(alpha = 0.80f),
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                    IconButton(onClick = onToggleLyrics, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.Rounded.Lyrics,
+                            contentDescription = "Lyrics",
+                            tint = if (showLyrics) accent else Color.White.copy(alpha = 0.80f),
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                    IconButton(onClick = onOpenQueue, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.QueueMusic,
+                            contentDescription = "Up Next Queue",
+                            tint = Color.White.copy(alpha = 0.90f),
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
                 }
             }
 
@@ -2136,8 +2327,9 @@ private fun NowPlayingScreen(
                             shownTrack.artworkUri?.takeIf { it.isNotBlank() }?.let { uri ->
                                 ImageRequest.Builder(context)
                                     .data(uri)
-                                    .memoryCacheKey(uri)
-                                    .placeholderMemoryCacheKey(uri)
+                                    .size(720)
+                                    .memoryCacheKey("cover:$uri")
+                                    .placeholderMemoryCacheKey("cover:$uri")
                                     .crossfade(false)
                                     .build()
                             }
@@ -2274,16 +2466,16 @@ private fun NowPlayingScreen(
                                     }
                                 }
                             }
-                            // Soft bottom gradient scrim + overlaid marquee Title & Artist (One UI 8 lockscreen pattern)
+                            // Soft bottom gradient scrim + overlaid marquee Title (with smooth edge fade) & Artist
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .background(
                                         Brush.verticalGradient(
                                             0.0f to Color.Transparent,
-                                            0.52f to Color.Transparent,
-                                            0.78f to Color(0x8C08080D),
-                                            1.0f to Color(0xE808080D),
+                                            0.46f to Color.Transparent,
+                                            0.74f to Color(0x9A08080D),
+                                            1.0f to Color(0xEE08080D),
                                         ),
                                     ),
                             )
@@ -2291,26 +2483,45 @@ private fun NowPlayingScreen(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .fillMaxWidth()
-                                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                                    .padding(horizontal = 16.dp, vertical = 16.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
-                                Text(
-                                    text = shownTrack.title,
-                                    style = MaterialTheme.typography.titleLarge.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        shadow = Shadow(
-                                            color = Color.Black.copy(alpha = 0.65f),
-                                            offset = Offset(0f, 2f),
-                                            blurRadius = 8f,
-                                        ),
-                                    ),
-                                    color = Color.White,
-                                    maxLines = 1,
-                                    textAlign = TextAlign.Center,
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .basicMarquee(iterations = Int.MAX_VALUE),
-                                )
+                                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                        .drawWithContent {
+                                            drawContent()
+                                            drawRect(
+                                                brush = Brush.horizontalGradient(
+                                                    0.0f to Color.Transparent,
+                                                    0.07f to Color.Black,
+                                                    0.93f to Color.Black,
+                                                    1.0f to Color.Transparent,
+                                                ),
+                                                blendMode = BlendMode.DstIn,
+                                            )
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = shownTrack.title,
+                                        style = MaterialTheme.typography.titleLarge.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            shadow = Shadow(
+                                                color = Color.Black.copy(alpha = 0.65f),
+                                                offset = Offset(0f, 2f),
+                                                blurRadius = 8f,
+                                            ),
+                                        ),
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .basicMarquee(iterations = Int.MAX_VALUE)
+                                            .padding(horizontal = 12.dp),
+                                    )
+                                }
                                 if (shownTrack.subtitle.isNotBlank()) {
                                     Spacer(Modifier.height(3.dp))
                                     Text(
@@ -2326,6 +2537,7 @@ private fun NowPlayingScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(horizontal = 10.dp),
                                     )
                                 }
                             }
@@ -2346,11 +2558,11 @@ private fun NowPlayingScreen(
 
             Spacer(Modifier.height(20.dp))
 
-            // Output, Favorite, Playlist & Sound Boost row
+            // Output, Favorite & Sound Boost row (aligned flush with timeline track ends)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
+                    .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val audioLabel = if (state.soundProfile != SurSoundProfile.OFF) {
@@ -2430,7 +2642,8 @@ private fun NowPlayingScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
+                    .offset(y = (-4).dp)
+                    .padding(horizontal = 10.dp),
             ) {
                 val shownPos = if (isDraggingSeek && state.durationMs > 0L) (dragSeekPos * state.durationMs).toLong() else state.positionMs
                 Text(
@@ -3059,31 +3272,33 @@ private fun QueueSheetContent(
             ) {
                 itemsIndexed(queue, key = { i, t -> "${t.id}:$i" }) { idx, track ->
                     val isCurrent = idx == activeIndex
-                    TrackRow(
-                        track = track,
-                        isActive = isCurrent,
-                        accent = accent,
-                        onClick = { onJump(idx) },
-                        trailingContent = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (idx > 0) {
-                                    IconButton(onClick = { onMove(idx, idx - 1) }, modifier = Modifier.size(28.dp)) {
-                                        Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Move up", tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.size(18.dp))
+                    Box(modifier = Modifier.animateItem()) {
+                        TrackRow(
+                            track = track,
+                            isActive = isCurrent,
+                            accent = accent,
+                            onClick = { onJump(idx) },
+                            trailingContent = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (idx > 0) {
+                                        IconButton(onClick = { onMove(idx, idx - 1) }, modifier = Modifier.size(28.dp)) {
+                                            Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Move up", tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    if (idx < queue.lastIndex) {
+                                        IconButton(onClick = { onMove(idx, idx + 1) }, modifier = Modifier.size(28.dp)) {
+                                            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Move down", tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    if (!isCurrent) {
+                                        IconButton(onClick = { onRemove(idx) }, modifier = Modifier.size(28.dp)) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(16.dp))
+                                        }
                                     }
                                 }
-                                if (idx < queue.lastIndex) {
-                                    IconButton(onClick = { onMove(idx, idx + 1) }, modifier = Modifier.size(28.dp)) {
-                                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Move down", tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.size(18.dp))
-                                    }
-                                }
-                                if (!isCurrent) {
-                                    IconButton(onClick = { onRemove(idx) }, modifier = Modifier.size(28.dp)) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                            }
-                        },
-                    )
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -3363,8 +3578,16 @@ private fun ArtworkThumbnail(
             )
         }
         if (!uri.isNullOrBlank()) {
+            val thumbRequest = remember(context, uri) {
+                ImageRequest.Builder(context)
+                    .data(uri)
+                    .size(160)
+                    .memoryCacheKey("thumb:$uri")
+                    .crossfade(false)
+                    .build()
+            }
             AsyncImage(
-                model = uri,
+                model = thumbRequest,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

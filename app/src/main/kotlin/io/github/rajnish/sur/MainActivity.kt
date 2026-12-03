@@ -79,6 +79,13 @@ class MainActivity : ComponentActivity() {
         viewModel.onPermissionChanged(hasAudioPermission())
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            SurLocalArtwork.trimMemory()
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         when (intent?.action) {
             Intent.ACTION_VIEW -> {

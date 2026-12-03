@@ -83,8 +83,11 @@ data class SurUiState(
     val playlists: List<SurPlaylist> = emptyList(),
     val mostPlayed: List<SurPlayStat> = emptyList(),
     val searchQuery: String = "",
+    val searchSuggestions: List<String> = emptyList(),
     val searchResults: List<SurSearchResult> = emptyList(),
     val isSearching: Boolean = false,
+    val isLoadingMoreSearch: Boolean = false,
+    val hasMoreSearchResults: Boolean = false,
     val searchError: String? = null,
     val importedPlaylist: SurPlaylistImport? = null,
     val isImportingPlaylist: Boolean = false,
@@ -130,6 +133,8 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     private var paletteJob: Job? = null
     private var lyricsJob: Job? = null
     private var prewarmJob: Job? = null
+    private var suggestionJob: Job? = null
+    private var loadMoreJob: Job? = null
     private var lastArtUri: String? = null
     private var lastTrackId: String? = null
     private var lastHistoryVersion: Int = -1
@@ -586,23 +591,64 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onSearchQueryChanged(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
+        suggestionJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.length < 2 || SurFormatters.looksLikeUrl(trimmed)) {
+            _uiState.update { it.copy(searchSuggestions = emptyList()) }
+            return
+        }
+        suggestionJob = viewModelScope.launch {
+            delay(175L)
+            val list = ytRepo.fetchSuggestions(trimmed)
+            _uiState.update { cur ->
+                if (cur.searchQuery.trim() == trimmed) cur.copy(searchSuggestions = list) else cur
+            }
+        }
+    }
+
+    fun clearSearchSuggestions() {
+        suggestionJob?.cancel()
+        _uiState.update { it.copy(searchSuggestions = emptyList()) }
+    }
+
+    fun selectSearchSuggestion(suggestion: String) {
+        suggestionJob?.cancel()
+        _uiState.update { it.copy(searchQuery = suggestion, searchSuggestions = emptyList()) }
+        runOnlineSearch(suggestion)
+    }
+
+    fun fillSearchSuggestion(suggestion: String) {
+        onSearchQueryChanged(suggestion)
     }
 
     fun runOnlineSearch(explicitQuery: String? = null) {
         val q = (explicitQuery ?: _uiState.value.searchQuery).trim()
         if (q.isEmpty()) return
+        suggestionJob?.cancel()
+        loadMoreJob?.cancel()
         if (SurFormatters.looksLikePlaylistUrl(q)) {
+            _uiState.update { it.copy(searchSuggestions = emptyList()) }
             importPlaylistUrl(q)
             return
         }
-        _uiState.update { it.copy(searchQuery = q, isSearching = true, searchError = null) }
+        _uiState.update {
+            it.copy(
+                searchQuery = q,
+                searchSuggestions = emptyList(),
+                isSearching = true,
+                isLoadingMoreSearch = false,
+                hasMoreSearchResults = false,
+                searchError = null,
+            )
+        }
         viewModelScope.launch {
             try {
-                val results = ytRepo.search(q)
+                val (results, hasMore) = ytRepo.searchPaginated(q)
                 _uiState.update {
                     it.copy(
                         searchResults = results,
                         isSearching = false,
+                        hasMoreSearchResults = hasMore,
                         searchError = if (results.isEmpty()) "No results found" else null,
                     )
                 }
@@ -622,9 +668,29 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isSearching = false,
+                        hasMoreSearchResults = false,
                         searchError = e.message ?: "Search failed",
                     )
                 }
+            }
+        }
+    }
+
+    fun loadMoreSearchResults() {
+        val st = _uiState.value
+        if (st.isSearching || st.isLoadingMoreSearch || !st.hasMoreSearchResults) return
+        _uiState.update { it.copy(isLoadingMoreSearch = true) }
+        loadMoreJob?.cancel()
+        loadMoreJob = viewModelScope.launch {
+            val (more, hasMore) = ytRepo.loadMoreSearchResults()
+            _uiState.update { cur ->
+                val existingUrls = cur.searchResults.asSequence().map { it.pageUrl }.toHashSet()
+                val unique = more.filter { it.pageUrl !in existingUrls }
+                cur.copy(
+                    searchResults = cur.searchResults + unique,
+                    isLoadingMoreSearch = false,
+                    hasMoreSearchResults = hasMore && unique.isNotEmpty(),
+                )
             }
         }
     }

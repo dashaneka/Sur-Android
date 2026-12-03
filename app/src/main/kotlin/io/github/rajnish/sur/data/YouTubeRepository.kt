@@ -29,13 +29,16 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request as OkRequest
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.schabi.newpipe.extractor.ListExtractor
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.search.SearchExtractor
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.ByteArrayOutputStream
@@ -76,12 +79,12 @@ class YouTubeRepository {
 
         val sharedHttpClient: OkHttpClient by lazy {
             val dispatcher = OkDispatcher().apply {
-                maxRequests = 40
-                maxRequestsPerHost = 16
+                maxRequests = 24
+                maxRequestsPerHost = 10
             }
             OkHttpClient.Builder()
                 .dispatcher(dispatcher)
-                .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+                .connectionPool(ConnectionPool(5, 2, TimeUnit.MINUTES))
                 .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .retryOnConnectionFailure(true)
                 .connectTimeout(12, TimeUnit.SECONDS)
@@ -170,10 +173,90 @@ class YouTubeRepository {
         }
     }
 
-    suspend fun search(query: String): List<SurSearchResult> = withContext(Dispatchers.IO) {
+    private var activeSearchExtractor: SearchExtractor? = null
+    private var activeSearchNextPage: Page? = null
+    private val activeSearchSeenUrls = HashSet<String>()
+
+    /** Fast YouTube-style live search autocomplete recommendations while typing. */
+    suspend fun fetchSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.length < 2 || SurFormatters.looksLikeUrl(q)) return@withContext emptyList()
+        ensureInit()
+        try {
+            val extractor = ServiceList.YouTube.suggestionExtractor
+            val list = extractor.suggestionList(q)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals(q, ignoreCase = true) }
+                .distinct()
+                .take(8)
+            if (list.isNotEmpty()) return@withContext list
+        } catch (_: Exception) {
+            // Fall through to lightweight suggestqueries endpoint
+        }
+        try {
+            val encoded = java.net.URLEncoder.encode(q, "UTF-8")
+            val req = OkRequest.Builder()
+                .url("https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=$encoded")
+                .header("User-Agent", USER_AGENT)
+                .build()
+            sharedHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext emptyList()
+                val body = resp.body?.string() ?: return@withContext emptyList()
+                // Firefox format: ["query",["sug1","sug2",...]]
+                val arrStart = body.indexOf('[', body.indexOf(',') + 1)
+                val arrEnd = body.indexOf(']', arrStart + 1)
+                if (arrStart < 0 || arrEnd <= arrStart) return@withContext emptyList()
+                val inner = body.substring(arrStart + 1, arrEnd)
+                Regex("\"((?:\\\\.|[^\"\\\\])*)\"").findAll(inner)
+                    .map { m ->
+                        m.groupValues[1]
+                            .replace("\\\"", "\"")
+                            .replace("\\\\", "\\")
+                            .trim()
+                    }
+                    .filter { it.isNotEmpty() && !it.equals(q, ignoreCase = true) }
+                    .distinct()
+                    .take(8)
+                    .toList()
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun mapStreamItems(items: List<*>): List<SurSearchResult> {
+        val out = ArrayList<SurSearchResult>(items.size)
+        for (raw in items) {
+            val item = raw as? StreamInfoItem ?: continue
+            if (item.duration < 0) continue
+            val url = item.url ?: continue
+            if (!activeSearchSeenUrls.add(url)) continue
+            out.add(
+                SurSearchResult(
+                    title = item.name.ifBlank { "Untitled" },
+                    artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
+                    durationSecs = item.duration,
+                    pageUrl = url,
+                    thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
+                ),
+            )
+        }
+        return out
+    }
+
+    suspend fun search(query: String): List<SurSearchResult> = searchPaginated(query).first
+
+    /**
+     * Searches YouTube and returns an initial rich batch (~25-35 tracks) plus whether more pages
+     * can be loaded infinitely on scroll via [loadMoreSearchResults].
+     */
+    suspend fun searchPaginated(query: String): Pair<List<SurSearchResult>, Boolean> = withContext(Dispatchers.IO) {
         ensureInit()
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) return@withContext emptyList()
+        activeSearchExtractor = null
+        activeSearchNextPage = null
+        activeSearchSeenUrls.clear()
+        if (trimmed.isEmpty()) return@withContext emptyList<SurSearchResult>() to false
 
         if (SurFormatters.looksLikeUrl(trimmed)) {
             val normalized = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
@@ -192,24 +275,44 @@ class YouTubeRepository {
                     pageUrl = normalized,
                     thumbnailUrl = thumb,
                 ),
-            )
+            ) to false
         }
 
         val searchExtractor = ServiceList.YouTube.getSearchExtractor(trimmed)
         searchExtractor.fetchPage()
-        searchExtractor.initialPage.items
-            .filterIsInstance<StreamInfoItem>()
-            .filter { it.duration >= 0 }
-            .take(15)
-            .map { item ->
-                SurSearchResult(
-                    title = item.name.ifBlank { "Untitled" },
-                    artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
-                    durationSecs = item.duration,
-                    pageUrl = item.url,
-                    thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
-                )
+        var page: ListExtractor.InfoItemsPage<*> = searchExtractor.initialPage
+        val collected = ArrayList<SurSearchResult>(36)
+        collected.addAll(mapStreamItems(page.items))
+
+        // Automatically fetch a second page if page 1 had fewer than 24 playable tracks (just like YouTube!)
+        if (collected.size < 24 && page.hasNextPage()) {
+            try {
+                page = searchExtractor.getPage(page.nextPage)
+                collected.addAll(mapStreamItems(page.items))
+            } catch (_: Exception) {
+                // Keep page 1 results cleanly
             }
+        }
+
+        activeSearchExtractor = searchExtractor
+        activeSearchNextPage = if (page.hasNextPage()) page.nextPage else null
+        collected to (activeSearchNextPage != null)
+    }
+
+    /** Loads the next batch of YouTube search results when scrolling near the bottom. */
+    suspend fun loadMoreSearchResults(): Pair<List<SurSearchResult>, Boolean> = withContext(Dispatchers.IO) {
+        val extractor = activeSearchExtractor ?: return@withContext emptyList<SurSearchResult>() to false
+        val next = activeSearchNextPage ?: return@withContext emptyList<SurSearchResult>() to false
+        ensureInit()
+        try {
+            val page = extractor.getPage(next)
+            val batch = mapStreamItems(page.items)
+            activeSearchNextPage = if (page.hasNextPage() && activeSearchSeenUrls.size < 160) page.nextPage else null
+            batch to (activeSearchNextPage != null)
+        } catch (_: Exception) {
+            activeSearchNextPage = null
+            emptyList<SurSearchResult>() to false
+        }
     }
 
     /** Extracts a YouTube / YouTube Music playlist URL into tracks (up to 100 tracks). */
@@ -339,7 +442,7 @@ class YouTubeRepository {
                         related = related,
                         fetchedAtMs = System.currentTimeMillis(),
                     )
-                    if (streamCache.size > 64) streamCache.clear()
+                    if (streamCache.size >= 24) streamCache.clear()
                     streamCache[pageUrl] = fresh
                     deferred.complete(fresh)
                     fresh
