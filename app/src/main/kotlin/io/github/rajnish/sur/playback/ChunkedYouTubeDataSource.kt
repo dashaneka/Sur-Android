@@ -50,7 +50,7 @@ class ChunkedYouTubeDataSource(
 ) : DataSource {
 
     companion object {
-        const val FIRST_CHUNK_BYTES: Long = 256L * 1024L // Ultra-fast first chunk on start & uncached seeks
+        const val FIRST_CHUNK_BYTES: Long = 128L * 1024L // Ultra-fast 128 KB (~8s Opus) first chunk for instant start & seek!
         const val DEFAULT_CHUNK_BYTES: Long = 512L * 1024L
         private val CONTENT_RANGE_TOTAL = Regex("""bytes\s+\d+-\d+/(\d+)""")
     }

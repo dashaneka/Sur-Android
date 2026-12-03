@@ -26,10 +26,13 @@ import coil.fetch.SourceResult
 import coil.memory.MemoryCache
 import coil.request.Options
 import io.github.rajnish.sur.R
-import io.github.rajnish.sur.data.YouTubeRepository
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
 import okio.Buffer
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 data class VinylPalette(
@@ -123,11 +126,25 @@ object SurLocalArtwork {
         return extractEmbeddedPicture(context, audioUri)
     }
 
+    // Dedicated low-priority thumbnail client so loading 20+ search thumbnails NEVER starves audio chunks or search API!
+    private val thumbnailHttpClient: OkHttpClient by lazy {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 8
+            maxRequestsPerHost = 4
+        }
+        OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(3, 60, TimeUnit.SECONDS))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
+
     fun imageLoader(context: Context): ImageLoader {
         sharedLoader?.let { return it }
         return synchronized(this) {
             sharedLoader ?: ImageLoader.Builder(context.applicationContext)
-                .okHttpClient { YouTubeRepository.sharedHttpClient }
+                .okHttpClient { thumbnailHttpClient }
                 .allowRgb565(true)
                 .memoryCache {
                     MemoryCache.Builder(context.applicationContext)
