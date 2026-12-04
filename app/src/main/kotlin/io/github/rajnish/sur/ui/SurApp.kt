@@ -986,12 +986,15 @@ private fun LibraryTab(
                                     color = Color.White,
                                 )
                                 Text(
-                                    text = "Jump back in & fresh picks from your taste",
+                                    text = "Jump back in & similar picks",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            TextButton(onClick = { onPlayTracks(pickTracks, 0) }) {
+                            TextButton(
+                                onClick = { onPlayTracks(pickTracks, 0) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
                                 Text("Play Mix", color = accent, fontWeight = FontWeight.SemiBold)
                             }
                         }
@@ -1015,6 +1018,17 @@ private fun LibraryTab(
             }
 
             if (hasDownloads) {
+                if (state.quickPicks.isNotEmpty()) {
+                    item(key = "downloads_section_header") {
+                        Text(
+                            text = "Downloaded",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                }
                 itemsIndexed(state.downloadedTracks, key = { _, t -> t.id }) { idx, track ->
                     SwipeToPlayNextRow(accent = accent, onPlayNext = { onPlayNext(track) }) {
                         TrackRow(
@@ -1363,6 +1377,13 @@ private fun QuickPickCard(
         ),
         label = "qp_scale",
     )
+    val displayTitle = remember(track.title) {
+        if ('_' in track.title && !track.title.contains(' ')) {
+            track.title.replace('_', ' ').trim()
+        } else {
+            track.title
+        }
+    }
     Column(
         modifier = Modifier
             .width(124.dp)
@@ -1376,7 +1397,6 @@ private fun QuickPickCard(
                     onWarmTouch()
                 }
             }
-            .clip(RoundedCornerShape(16.dp))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1385,7 +1405,6 @@ private fun QuickPickCard(
                     onClick()
                 },
             ),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(
             modifier = Modifier
@@ -1397,6 +1416,7 @@ private fun QuickPickCard(
                 uri = track.artworkUri,
                 size = 124.dp,
                 seed = "${track.title}|${track.artist}",
+                cornerRadius = 16.dp,
             )
             if (isActive) {
                 Box(
@@ -1426,8 +1446,9 @@ private fun QuickPickCard(
                 }
             }
         }
+        Spacer(Modifier.height(7.dp))
         Text(
-            text = track.title,
+            text = displayTitle,
             style = MaterialTheme.typography.bodySmall,
             fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
             color = if (isActive) accent else Color.White,
@@ -1435,6 +1456,7 @@ private fun QuickPickCard(
             overflow = TextOverflow.Ellipsis,
         )
         if (track.subtitle.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = track.subtitle,
                 style = MaterialTheme.typography.labelSmall,
@@ -4220,13 +4242,14 @@ private fun ArtworkThumbnail(
     uri: String?,
     size: androidx.compose.ui.unit.Dp,
     seed: String,
+    cornerRadius: androidx.compose.ui.unit.Dp = 10.dp,
 ) {
     val context = LocalContext.current
     val fallbackHero = remember(context) { SurLocalArtwork.heroImageBitmap(context) }
     Box(
         modifier = Modifier
             .size(size)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(cornerRadius))
             .background(Color(0xFF1F1E2D)),
         contentAlignment = Alignment.Center,
     ) {
