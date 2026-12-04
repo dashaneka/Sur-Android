@@ -16,10 +16,37 @@ import java.util.UUID
 
 class SurCollectionStore(context: Context) {
     private val storeFile = File(context.applicationContext.filesDir, "sur_collections.json")
+    private val quickPicksFile = File(context.applicationContext.filesDir, "sur_quick_picks.json")
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
         prettyPrint = false
+    }
+
+    suspend fun loadQuickPicks(): List<io.github.rajnish.sur.model.SurSavedTrack> = withContext(Dispatchers.IO) {
+        synchronized(LOCK) {
+            if (!quickPicksFile.exists()) return@synchronized emptyList()
+            try {
+                json.decodeFromString<List<io.github.rajnish.sur.model.SurSavedTrack>>(quickPicksFile.readText())
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+
+    suspend fun saveQuickPicks(picks: List<io.github.rajnish.sur.model.SurSavedTrack>) = withContext(Dispatchers.IO) {
+        synchronized(LOCK) {
+            try {
+                val tmp = File(quickPicksFile.parentFile, "${quickPicksFile.name}.tmp")
+                tmp.writeText(json.encodeToString(picks.take(16)))
+                if (!tmp.renameTo(quickPicksFile)) {
+                    quickPicksFile.writeText(tmp.readText())
+                    tmp.delete()
+                }
+            } catch (_: Exception) {
+                // Best-effort cache
+            }
+        }
     }
 
     suspend fun load(): SurCollectionsData = withContext(Dispatchers.IO) {

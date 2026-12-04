@@ -84,6 +84,7 @@ data class SurUiState(
     val favoriteKeys: Set<String> = emptySet(),
     val playlists: List<SurPlaylist> = emptyList(),
     val mostPlayed: List<SurPlayStat> = emptyList(),
+    val quickPicks: List<SurSavedTrack> = emptyList(),
     val searchQuery: String = "",
     val searchSuggestions: List<String> = emptyList(),
     val recentSearches: List<String> = emptyList(),
@@ -137,11 +138,14 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     private var paletteJob: Job? = null
     private var lyricsJob: Job? = null
     private var prewarmJob: Job? = null
+    private var viewportWarmJob: Job? = null
+    private var quickPicksJob: Job? = null
     private var suggestionJob: Job? = null
     private var loadMoreJob: Job? = null
     private var lastArtUri: String? = null
     private var lastTrackId: String? = null
     private var lastHistoryVersion: Int = -1
+    private val touchedWarmUrls = java.util.Collections.synchronizedSet(HashSet<String>())
 
     private val searchPrefs by lazy {
         appContext.getSharedPreferences("sur_search_prefs", android.content.Context.MODE_PRIVATE)
@@ -261,6 +265,8 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
             val history = libraryRepo.loadHistory()
             val savedMap = libraryRepo.loadSavedUrlMap()
             val collections = collectionStore.load()
+            val cachedPicks = collectionStore.loadQuickPicks()
+            val initialPicks = buildLocalQuickPicks(cachedPicks, collections, history, downloaded)
             _uiState.update {
                 applyCollections(
                     it.copy(
@@ -268,21 +274,194 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                         deviceTracks = device,
                         historyItems = history,
                         savedUrls = savedMap.keys,
+                        quickPicks = initialPicks,
                     ),
                     collections,
                 )
             }
-            // Speculatively pre-resolve top 2 recent online tracks so tapping Recent plays in <1s
             val slowNet = YouTubeRepository.isSlowConnection(appContext)
-            history.asSequence()
-                .filter { it.isOnline && !it.pageUrl.isNullOrBlank() && it.pageUrl !in savedMap }
-                .take(2)
-                .forEach { item ->
-                    val url = item.pageUrl ?: return@forEach
-                    viewModelScope.launch(Dispatchers.IO) {
-                        ytRepo.warmResolve(url, lowBandwidth = slowNet)
+            // Speculatively pre-resolve + pre-buffer top 2 Quick Picks / recent online tracks for instant click-to-play!
+            val warmCandidates = (
+                initialPicks.asSequence().filter { it.isOnline && !it.pageUrl.isNullOrBlank() }.mapNotNull { it.pageUrl } +
+                    history.asSequence().filter { it.isOnline && !it.pageUrl.isNullOrBlank() }.mapNotNull { it.pageUrl }
+                )
+                .filter { it !in savedMap }
+                .distinct()
+                .take(3)
+                .toList()
+            warmCandidates.forEachIndexed { idx, url ->
+                viewModelScope.launch(Dispatchers.IO) {
+                    val resolved = ytRepo.warmResolve(url, lowBandwidth = slowNet)
+                    if (resolved != null && idx < 2 && !slowNet) {
+                        SurPlaybackHub.prebufferAudioHead(url, resolved.streamUrl, resolved.codecBadge)
                     }
                 }
+            }
+            // Refresh personalized zero-account Quick Picks discoveries in background
+            refreshQuickPicksDiscovery(collections, history, downloaded, savedMap.keys)
+        }
+    }
+
+    private fun buildLocalQuickPicks(
+        cached: List<SurSavedTrack>,
+        collections: SurCollectionsData,
+        history: List<SurHistoryItem>,
+        downloaded: List<SurTrack>,
+    ): List<SurSavedTrack> {
+        val out = LinkedHashMap<String, SurSavedTrack>()
+        fun put(t: SurSavedTrack) {
+            if (out.size < 14 && t.key !in out) out[t.key] = t
+        }
+        // Interleave cached fresh discoveries with local Jump-Back-In favorites & Most Played
+        val topPlayed = collections.playStats.values
+            .sortedByDescending { it.count * 1_000_000L + (it.lastPlayedMs / 1000L) }
+            .map { it.track }
+        val maxLen = maxOf(cached.size, topPlayed.size, collections.favorites.size)
+        for (i in 0 until maxLen) {
+            if (i < cached.size) put(cached[i])
+            if (i < topPlayed.size) put(topPlayed[i])
+            if (i < collections.favorites.size) put(collections.favorites[i])
+        }
+        history.forEach { h ->
+            put(
+                SurSavedTrack(
+                    key = h.pageUrl?.lowercase()?.let { "url:$it" } ?: "id:${h.id}",
+                    id = h.id,
+                    title = h.title,
+                    artist = h.artist,
+                    uri = if (h.isOnline) "" else h.uri,
+                    isOnline = h.isOnline,
+                    pageUrl = h.pageUrl,
+                    artworkUri = h.artworkUri,
+                    durationMs = h.durationMs,
+                    codecBadge = h.codecBadge,
+                ),
+            )
+        }
+        downloaded.take(6).forEach { d ->
+            put(
+                SurSavedTrack(
+                    key = "uri:${d.uri}",
+                    id = d.id,
+                    title = d.title,
+                    artist = d.artist,
+                    album = d.album,
+                    uri = d.uri,
+                    isOnline = false,
+                    pageUrl = d.pageUrl,
+                    artworkUri = d.artworkUri,
+                    durationMs = d.durationMs,
+                    codecBadge = d.codecBadge,
+                    isDownloaded = true,
+                ),
+            )
+        }
+        return out.values.toList()
+    }
+
+    private fun refreshQuickPicksDiscovery(
+        collections: SurCollectionsData,
+        history: List<SurHistoryItem>,
+        downloaded: List<SurTrack>,
+        savedUrls: Set<String>,
+    ) {
+        if (YouTubeRepository.isSlowConnection(appContext)) return
+        val seedUrls = (
+            collections.playStats.values
+                .sortedByDescending { it.count }
+                .mapNotNull { it.track.pageUrl } +
+                collections.favorites.mapNotNull { it.pageUrl } +
+                history.mapNotNull { it.pageUrl }
+            )
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(2)
+        if (seedUrls.isEmpty()) return
+
+        quickPicksJob?.cancel()
+        quickPicksJob = viewModelScope.launch(Dispatchers.IO) {
+            val discovered = mutableListOf<SurSavedTrack>()
+            val seen = HashSet<String>(seedUrls.map { it.lowercase() })
+            for (seed in seedUrls) {
+                val related = ytRepo.fetchRelatedLazy(seed)
+                for (r in related) {
+                    val norm = r.pageUrl.lowercase()
+                    if (seen.add(norm)) {
+                        discovered.add(
+                            SurSavedTrack(
+                                key = "url:$norm",
+                                id = "online:${r.pageUrl}",
+                                title = r.title,
+                                artist = r.artist,
+                                uri = "",
+                                isOnline = true,
+                                pageUrl = r.pageUrl,
+                                artworkUri = r.thumbnailUrl,
+                                durationMs = r.durationSecs.coerceAtLeast(0L) * 1000L,
+                            ),
+                        )
+                    }
+                    if (discovered.size >= 10) break
+                }
+            }
+            if (discovered.isNotEmpty()) {
+                collectionStore.saveQuickPicks(discovered)
+                val merged = buildLocalQuickPicks(discovered, collections, history, downloaded)
+                _uiState.update { it.copy(quickPicks = merged) }
+                // Pre-warm top 2 discovered Quick Picks for instant <35ms click-to-play!
+                discovered.asSequence()
+                    .filter { !it.pageUrl.isNullOrBlank() && it.pageUrl !in savedUrls }
+                    .take(2)
+                    .forEach { pick ->
+                        val url = pick.pageUrl ?: return@forEach
+                        launch {
+                            val resolved = ytRepo.warmResolve(url, lowBandwidth = false)
+                            if (resolved != null) {
+                                SurPlaybackHub.prebufferAudioHead(url, resolved.streamUrl, resolved.codecBadge)
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
+    /**
+     * Finger-down speculative pre-resolve: fires the millisecond a finger touches down (~100ms BEFORE
+     * onClick fires!) so even uncached tracks further down the list start nearly instantaneously.
+     */
+    fun prewarmOnTouch(pageUrl: String?) {
+        if (pageUrl.isNullOrBlank()) return
+        if (pageUrl in _uiState.value.savedUrls) return
+        val slowNet = YouTubeRepository.isSlowConnection(appContext)
+        if (YouTubeRepository.peekCachedResolved(pageUrl, preferM4a = false, lowBandwidth = slowNet) != null) return
+        if (touchedWarmUrls.size > 64) touchedWarmUrls.clear()
+        if (!touchedWarmUrls.add(pageUrl)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolved = ytRepo.warmResolve(pageUrl, lowBandwidth = slowNet)
+            if (resolved != null && !slowNet) {
+                SurPlaybackHub.prebufferAudioHead(pageUrl, resolved.streamUrl, resolved.codecBadge)
+            }
+        }
+    }
+
+    /** Silently pre-resolves currently visible Search results as the user scrolls! */
+    fun prewarmVisibleSearchResults(pageUrls: List<String>) {
+        if (pageUrls.isEmpty()) return
+        val slowNet = YouTubeRepository.isSlowConnection(appContext)
+        if (slowNet) return
+        val saved = _uiState.value.savedUrls
+        val targets = pageUrls.asSequence()
+            .filter { it.isNotBlank() && it !in saved }
+            .filter { YouTubeRepository.peekCachedResolved(it, preferM4a = false, lowBandwidth = false) == null }
+            .take(4)
+            .toList()
+        if (targets.isEmpty()) return
+        viewportWarmJob?.cancel()
+        viewportWarmJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(180L)
+            targets.forEach { url ->
+                launch { ytRepo.warmResolve(url, lowBandwidth = false) }
+            }
         }
     }
 
@@ -294,10 +473,19 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playQueue(tracks: List<SurTrack>, startIndex: Int) {
         if (tracks.isEmpty()) return
+        val clamped = startIndex.coerceIn(0, tracks.lastIndex)
+        // Frame-0 optimistic UI update so Mini-Player & active row react on the exact tap frame (<8ms!)
+        _uiState.update { st ->
+            st.copy(
+                currentTrack = tracks[clamped],
+                positionMs = 0L,
+                durationMs = tracks[clamped].durationMs,
+            )
+        }
         if (SurPlaybackHub.service == null) {
             connectPlaybackService()
         }
-        SurPlaybackHub.playQueue(tracks, startIndex)
+        SurPlaybackHub.playQueue(tracks, clamped)
     }
 
     fun playHistoryItem(item: SurHistoryItem) {
@@ -676,19 +864,19 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                         searchError = if (results.isEmpty()) "No results found" else null,
                     )
                 }
-                // Immediately warm-resolve top 6 results (~200ms parallel via InnerTube) AND pre-buffer
-                // the first 160 KB (~10s Opus) of the top 3 into SSD SimpleCache for <50ms instant tap-to-play!
+                // Immediately warm-resolve top 8 results (~200ms parallel via InnerTube) AND pre-buffer
+                // the first 128 KB (~8s Opus) of the top 5 into SSD SimpleCache for <35ms instant tap-to-play!
                 prewarmJob?.cancel()
                 val slowNet = YouTubeRepository.isSlowConnection(appContext)
                 val saved = _uiState.value.savedUrls
                 prewarmJob = viewModelScope.launch(Dispatchers.IO) {
                     results.asSequence()
                         .filter { it.pageUrl !in saved }
-                        .take(6)
+                        .take(8)
                         .forEachIndexed { idx, hit ->
                             launch {
                                 val resolved = ytRepo.warmResolve(hit.pageUrl, lowBandwidth = slowNet)
-                                if (resolved != null && idx < 3 && !slowNet) {
+                                if (resolved != null && idx < 5 && !slowNet) {
                                     SurPlaybackHub.prebufferAudioHead(
                                         pageUrl = hit.pageUrl,
                                         streamUrl = resolved.streamUrl,

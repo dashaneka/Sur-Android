@@ -1,10 +1,13 @@
 package io.github.rajnish.sur.ui
 
 import android.os.Build
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -20,7 +23,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
@@ -29,6 +34,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -53,6 +60,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -141,6 +149,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
@@ -168,6 +177,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -188,6 +198,7 @@ import io.github.rajnish.sur.model.SurHistoryItem
 import io.github.rajnish.sur.model.SurPlaylist
 import io.github.rajnish.sur.model.SurPlaylistImport
 import io.github.rajnish.sur.model.SurRepeatMode
+import io.github.rajnish.sur.model.SurSavedTrack
 import io.github.rajnish.sur.model.SurSearchResult
 import io.github.rajnish.sur.model.SurTrack
 import io.github.rajnish.sur.model.stableKey
@@ -195,10 +206,20 @@ import io.github.rajnish.sur.playback.SurSoundProfile
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+private fun View.surTick() {
+    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+}
+
+private fun View.surTap() {
+    performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -283,6 +304,7 @@ fun SurApp(
                                 onExpand = { showNowPlaying = true },
                                 onPlayPause = viewModel::togglePlayPause,
                                 onNext = viewModel::skipNext,
+                                onPrev = viewModel::skipPrevious,
                             )
                         }
                     }
@@ -336,7 +358,19 @@ fun SurApp(
                 AnimatedContent(
                     targetState = selectedTab,
                     transitionSpec = {
-                        fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                        val forward = targetState > initialState
+                        val slideIn = slideInHorizontally(
+                            animationSpec = spring(
+                                dampingRatio = 0.92f,
+                                stiffness = 540f,
+                            ),
+                            initialOffsetX = { if (forward) it / 8 else -it / 8 },
+                        ) + fadeIn(tween(180, easing = FastOutSlowInEasing))
+                        val slideOut = slideOutHorizontally(
+                            animationSpec = tween(140, easing = FastOutSlowInEasing),
+                            targetOffsetX = { if (forward) -it / 10 else it / 10 },
+                        ) + fadeOut(tween(120))
+                        slideIn togetherWith slideOut
                     },
                     label = "tab_content",
                 ) { tab ->
@@ -351,6 +385,7 @@ fun SurApp(
                             onPlayHistory = { item ->
                                 viewModel.playHistoryItem(item)
                             },
+                            onWarmTouch = viewModel::prewarmOnTouch,
                             onToggleFavorite = viewModel::toggleFavorite,
                             onCreatePlaylist = {
                                 pendingTrackForNewPlaylist = null
@@ -375,6 +410,8 @@ fun SurApp(
                             onRemoveRecentSearch = viewModel::removeRecentSearch,
                             onClearRecentSearches = viewModel::clearRecentSearches,
                             onLoadMore = viewModel::loadMoreSearchResults,
+                            onWarmTouch = viewModel::prewarmOnTouch,
+                            onPrewarmVisible = viewModel::prewarmVisibleSearchResults,
                             onPlay = { res ->
                                 viewModel.playSearchResult(res)
                             },
@@ -413,19 +450,28 @@ fun SurApp(
             }
         }
 
-        // Full-screen opaque Now Playing overlay with silky spring enter/exit
+        // Full-screen Now Playing overlay with 120Hz spring morph enter/exit
         AnimatedVisibility(
             visible = showNowPlaying && state.currentTrack != null,
             enter = slideInVertically(
                 animationSpec = spring(
-                    dampingRatio = 0.90f,
-                    stiffness = Spring.StiffnessMediumLow,
+                    dampingRatio = 0.88f,
+                    stiffness = 380f,
                 ),
-                initialOffsetY = { it },
-            ) + fadeIn(tween(180)),
+                initialOffsetY = { (it * 0.45f).roundToInt() },
+            ) + scaleIn(
+                animationSpec = spring(
+                    dampingRatio = 0.88f,
+                    stiffness = 380f,
+                ),
+                initialScale = 0.93f,
+            ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
             exit = slideOutVertically(
-                animationSpec = tween(220),
-                targetOffsetY = { it },
+                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                targetOffsetY = { (it * 0.40f).roundToInt() },
+            ) + scaleOut(
+                animationSpec = tween(210, easing = FastOutSlowInEasing),
+                targetScale = 0.94f,
             ) + fadeOut(tween(170)),
         ) {
             state.currentTrack?.let { track ->
@@ -637,6 +683,7 @@ private fun LibraryTab(
     onPlayTracks: (List<SurTrack>, Int) -> Unit,
     onPlayNext: (SurTrack) -> Unit,
     onPlayHistory: (SurHistoryItem) -> Unit,
+    onWarmTouch: (String?) -> Unit,
     onToggleFavorite: (SurTrack) -> Unit,
     onCreatePlaylist: () -> Unit,
     onDeletePlaylist: (String) -> Unit,
@@ -913,6 +960,54 @@ private fun LibraryTab(
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Zero-Account Discovery Shelf: Quick Picks / Jump Back In (instant local + background related)
+            if (state.quickPicks.isNotEmpty()) {
+                val pickTracks = state.quickPicks.map { it.toTrack() }
+                item(key = "quick_picks_shelf") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Quick Picks",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = "Jump back in & fresh picks from your taste",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(onClick = { onPlayTracks(pickTracks, 0) }) {
+                                Text("Play Mix", color = accent, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(end = 6.dp),
+                        ) {
+                            itemsIndexed(pickTracks, key = { i, t -> "qp:${t.id}:$i" }) { idx, track ->
+                                QuickPickCard(
+                                    track = track,
+                                    isActive = state.currentTrack?.id == track.id,
+                                    isPlaying = state.isPlaying,
+                                    accent = accent,
+                                    onWarmTouch = { onWarmTouch(track.pageUrl) },
+                                    onClick = { onPlayTracks(pickTracks, idx) },
+                                )
                             }
                         }
                     }
@@ -1249,6 +1344,109 @@ private fun LibraryTab(
 }
 
 @Composable
+private fun QuickPickCard(
+    track: SurTrack,
+    isActive: Boolean,
+    isPlaying: Boolean,
+    accent: Color,
+    onWarmTouch: () -> Unit,
+    onClick: () -> Unit,
+) {
+    val view = LocalView.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.94f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "qp_scale",
+    )
+    Column(
+        modifier = Modifier
+            .width(124.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .pointerInput(track.pageUrl) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    onWarmTouch()
+                }
+            }
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    view.surTick()
+                    onClick()
+                },
+            ),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(124.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xFF191926)),
+        ) {
+            ArtworkThumbnail(
+                uri = track.artworkUri,
+                size = 124.dp,
+                seed = "${track.title}|${track.artist}",
+            )
+            if (isActive) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.34f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LiveEqualizerBars(isPlaying = isPlaying, accent = accent)
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+        Text(
+            text = track.title,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
+            color = if (isActive) accent else Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (track.subtitle.isNotBlank()) {
+            Text(
+                text = track.subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
 private fun SearchTab(
     state: SurUiState,
     accent: Color,
@@ -1259,6 +1457,8 @@ private fun SearchTab(
     onRemoveRecentSearch: (String) -> Unit,
     onClearRecentSearches: () -> Unit,
     onLoadMore: () -> Unit,
+    onWarmTouch: (String?) -> Unit,
+    onPrewarmVisible: (List<String>) -> Unit,
     onPlay: (SurSearchResult) -> Unit,
     onPlayNext: (SurSearchResult) -> Unit,
     onAddQueue: (SurSearchResult) -> Unit,
@@ -1266,6 +1466,19 @@ private fun SearchTab(
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
+
+    // Quietly pre-resolve visible Search results as user scrolls so tapping ANY row is instant!
+    LaunchedEffect(listState, state.searchResults) {
+        snapshotFlow {
+            listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                state.searchResults.getOrNull(info.index)?.pageUrl
+            }
+        }
+            .distinctUntilChanged()
+            .collectLatest { urls ->
+                if (urls.isNotEmpty()) onPrewarmVisible(urls)
+            }
+    }
 
     // Trigger infinite-scroll pagination automatically when user scrolls within 5 items of the bottom
     val shouldLoadMore by remember(state.searchResults.size, state.hasMoreSearchResults, state.isLoadingMoreSearch) {
@@ -1530,6 +1743,7 @@ private fun SearchTab(
                                 downloadProgress = progress,
                                 isSaved = isSaved,
                                 accent = accent,
+                                onWarmTouch = { onWarmTouch(res.pageUrl) },
                                 onPlay = { onPlay(res) },
                                 onAddQueue = { onAddQueue(res) },
                                 onDownload = { onDownload(res) },
@@ -1723,9 +1937,11 @@ private fun SwipeToPlayNextRow(
     onPlayNext: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val view = LocalView.current
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
             if (value == SwipeToDismissBoxValue.StartToEnd) {
+                view.surTap()
                 onPlayNext()
             }
             false // Spring smoothly right back into place like Spotify!
@@ -1958,18 +2174,47 @@ private fun SearchResultRow(
     downloadProgress: Float?,
     isSaved: Boolean,
     accent: Color,
+    onWarmTouch: () -> Unit,
     onPlay: () -> Unit,
     onAddQueue: () -> Unit,
     onDownload: () -> Unit,
 ) {
+    val view = LocalView.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.985f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessHigh,
+        ),
+        label = "search_row_scale",
+    )
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = Color(0xFF14141E),
         contentColor = Color(0xFFF3F2F8),
         modifier = Modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .pointerInput(result.pageUrl) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    onWarmTouch()
+                }
+            }
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onPlay),
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    view.surTick()
+                    onPlay()
+                },
+            ),
     ) {
         Row(
             modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
@@ -2051,9 +2296,34 @@ private fun MiniPlayerBar(
     onExpand: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
+    onPrev: () -> Unit,
 ) {
+    val view = LocalView.current
     val rawProgress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     val progress by animateFloatAsState(targetValue = rawProgress, animationSpec = tween(220), label = "mini_prog")
+
+    // Elastic swipe left/right on Mini-Player to skip Next/Prev + tactile press spring!
+    var miniDragPx by remember { mutableFloatStateOf(0f) }
+    val animatedMiniX by animateFloatAsState(
+        targetValue = miniDragPx,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = 480f,
+        ),
+        label = "mini_swipe_x",
+    )
+    val swipeThresholdPx = with(LocalDensity.current) { 58.dp.toPx() }
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.975f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "mini_press_scale",
+    )
+
     val miniBg = accent.copy(alpha = 0.15f).compositeOver(Color(0xFF151520))
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -2063,8 +2333,41 @@ private fun MiniPlayerBar(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 6.dp)
+            .graphicsLayer {
+                translationX = animatedMiniX * 0.45f
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .pointerInput(track.id) {
+                detectHorizontalDragGestures(
+                    onDragEnd = {
+                        when {
+                            miniDragPx < -swipeThresholdPx -> {
+                                view.surTick()
+                                onNext()
+                            }
+                            miniDragPx > swipeThresholdPx -> {
+                                view.surTick()
+                                onPrev()
+                            }
+                        }
+                        miniDragPx = 0f
+                    },
+                    onDragCancel = { miniDragPx = 0f },
+                    onHorizontalDrag = { _, dragAmount ->
+                        miniDragPx = (miniDragPx + dragAmount).coerceIn(-140f, 140f)
+                    },
+                )
+            }
             .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onExpand),
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    view.surTick()
+                    onExpand()
+                },
+            ),
     ) {
         Column {
             Row(
@@ -2148,6 +2451,7 @@ private fun NowPlayingScreen(
     onToggleFavorite: () -> Unit,
     onSaveOffline: () -> Unit,
 ) {
+    val view = LocalView.current
     var isDraggingSeek by remember { mutableStateOf(false) }
     var dragSeekPos by remember { mutableFloatStateOf(0f) }
 
@@ -2163,15 +2467,39 @@ private fun NowPlayingScreen(
         }
     }
 
-    // Swipe-down to collapse (#1)
-    var verticalDragPx by remember { mutableFloatStateOf(0f) }
-    val animatedOffsetY by animateFloatAsState(verticalDragPx, tween(120), label = "offsetY")
-    val collapseThresholdPx = with(LocalDensity.current) { 120.dp.toPx() }
+    // Track skip direction (+1 Next, -1 Prev) for directional cover-art glide transitions
+    var skipDirection by remember { mutableIntStateOf(1) }
 
-    // Swipe left/right on cover art to skip Next/Previous (#1)
+    // Interactive swipe-down to collapse with live card-morph scale & rounded corners
+    var verticalDragPx by remember { mutableFloatStateOf(0f) }
+    val animatedOffsetY by animateFloatAsState(
+        targetValue = verticalDragPx,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
+        label = "offsetY",
+    )
+    val collapseThresholdPx = with(LocalDensity.current) { 115.dp.toPx() }
+    val collapseProgress = (animatedOffsetY / (collapseThresholdPx * 2.4f)).coerceIn(0f, 1f)
+
+    // Interactive 3D perspective horizontal swipe on cover art
     var artDragPx by remember { mutableFloatStateOf(0f) }
-    val animatedArtX by animateFloatAsState(artDragPx, tween(120), label = "artX")
-    val skipThresholdPx = with(LocalDensity.current) { 78.dp.toPx() }
+    val animatedArtX by animateFloatAsState(
+        targetValue = artDragPx,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
+        label = "artX",
+    )
+    val skipThresholdPx = with(LocalDensity.current) { 74.dp.toPx() }
+
+    // Living slow-drifting GPU ambient backdrop glow while playing (zero CPU overhead!)
+    val ambientInfinite = rememberInfiniteTransition(label = "ambient_drift")
+    val ambientBreath by ambientInfinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 13_000, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "ambient_breath",
+    )
 
     val sliderValue = if (isDraggingSeek) {
         dragSeekPos
@@ -2201,7 +2529,14 @@ private fun NowPlayingScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .offset { IntOffset(0, animatedOffsetY.roundToInt().coerceAtLeast(0)) }
+            .graphicsLayer {
+                translationY = animatedOffsetY.coerceAtLeast(0f)
+                val s = 1f - (collapseProgress * 0.08f)
+                scaleX = s
+                scaleY = s
+                alpha = 1f - (collapseProgress * 0.16f)
+            }
+            .clip(RoundedCornerShape((collapseProgress * 34f).dp))
             .background(Color(0xFF0A0A0F))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -2213,6 +2548,7 @@ private fun NowPlayingScreen(
                     detectVerticalDragGestures(
                         onDragEnd = {
                             if (verticalDragPx > collapseThresholdPx) {
+                                view.surTick()
                                 onCollapse()
                             }
                             verticalDragPx = 0f
@@ -2225,15 +2561,18 @@ private fun NowPlayingScreen(
                 }
             },
     ) {
-        // Full-bleed blurred ambient album-art backdrop (One UI 8 lock-screen pattern)
+        // Full-bleed living blurred ambient album-art backdrop (One UI 8 lock-screen pattern)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        alpha = 0.58f
-                        scaleX = 1.18f
-                        scaleY = 1.18f
+                        alpha = 0.60f
+                        val drift = if (state.isPlaying) ambientBreath else 0.5f
+                        val sc = 1.16f + drift * 0.09f
+                        scaleX = sc
+                        scaleY = sc
+                        translationX = (drift - 0.5f) * 26f
                     }
                     .blur(64.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded),
             ) {
@@ -2394,8 +2733,21 @@ private fun NowPlayingScreen(
                         targetState = track,
                         contentKey = { it.id },
                         transitionSpec = {
-                            (fadeIn(tween(220)) + scaleIn(initialScale = 0.94f, animationSpec = tween(220))) togetherWith
-                                (fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)))
+                            val enterSlide = slideInHorizontally(
+                                animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
+                                initialOffsetX = { (it * 0.24f * skipDirection).roundToInt() },
+                            ) + scaleIn(
+                                initialScale = 0.92f,
+                                animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
+                            ) + fadeIn(tween(200, easing = FastOutSlowInEasing))
+                            val exitSlide = slideOutHorizontally(
+                                animationSpec = tween(170, easing = FastOutSlowInEasing),
+                                targetOffsetX = { (-it * 0.22f * skipDirection).roundToInt() },
+                            ) + scaleOut(
+                                targetScale = 0.94f,
+                                animationSpec = tween(170),
+                            ) + fadeOut(tween(150))
+                            enterSlide togetherWith exitSlide
                         },
                         label = "cover_track_swap",
                     ) { shownTrack ->
@@ -2414,14 +2766,19 @@ private fun NowPlayingScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
-                                    scaleX = coverBreathScale
-                                    scaleY = coverBreathScale
+                                    val dragScale = 1f - (abs(animatedArtX) / 1800f).coerceAtMost(0.08f)
+                                    scaleX = coverBreathScale * dragScale
+                                    scaleY = coverBreathScale * dragScale
+                                    translationX = animatedArtX
+                                    rotationY = -(animatedArtX / 20f).coerceIn(-11f, 11f)
+                                    rotationZ = (animatedArtX / 48f).coerceIn(-4f, 4f)
+                                    cameraDistance = 14f * density
                                 }
-                                .offset { IntOffset(animatedArtX.roundToInt(), 0) }
                                 .pointerInput("double_tap_${shownTrack.id}") {
                                     detectTapGestures(
                                         onDoubleTap = { offset ->
                                             if (state.durationMs > 0L) {
+                                                view.surTick()
                                                 val isRight = offset.x >= size.width / 2f
                                                 val dir = if (isRight) 1 else -1
                                                 doubleTapSecs = if (doubleTapDir == dir) doubleTapSecs + 10 else 10
@@ -2436,14 +2793,22 @@ private fun NowPlayingScreen(
                                     detectHorizontalDragGestures(
                                         onDragEnd = {
                                             when {
-                                                artDragPx < -skipThresholdPx -> onNext()
-                                                artDragPx > skipThresholdPx -> onPrev()
+                                                artDragPx < -skipThresholdPx -> {
+                                                    skipDirection = 1
+                                                    view.surTick()
+                                                    onNext()
+                                                }
+                                                artDragPx > skipThresholdPx -> {
+                                                    skipDirection = -1
+                                                    view.surTick()
+                                                    onPrev()
+                                                }
                                             }
                                             artDragPx = 0f
                                         },
                                         onDragCancel = { artDragPx = 0f },
                                         onHorizontalDrag = { _, dragAmount ->
-                                            artDragPx = (artDragPx + dragAmount).coerceIn(-180f, 180f)
+                                            artDragPx = (artDragPx + dragAmount).coerceIn(-200f, 200f)
                                         },
                                     )
                                 }
@@ -2668,7 +3033,10 @@ private fun NowPlayingScreen(
                     label = "fav_pop",
                 )
                 IconButton(
-                    onClick = onToggleFavorite,
+                    onClick = {
+                        view.surTap()
+                        onToggleFavorite()
+                    },
                     modifier = Modifier.size(36.dp),
                 ) {
                     Icon(
@@ -2757,7 +3125,11 @@ private fun NowPlayingScreen(
                 ) {
                     FrostedTransportButton(
                         size = 56.dp,
-                        onClick = onPrev,
+                        onClick = {
+                            skipDirection = -1
+                            view.surTick()
+                            onPrev()
+                        },
                     ) {
                         Icon(
                             Icons.Rounded.SkipPrevious,
@@ -2768,7 +3140,10 @@ private fun NowPlayingScreen(
                     }
                     FrostedTransportButton(
                         size = 62.dp,
-                        onClick = onPlayPause,
+                        onClick = {
+                            view.surTick()
+                            onPlayPause()
+                        },
                     ) {
                         AnimatedContent(
                             targetState = state.isPlaying,
@@ -2788,7 +3163,11 @@ private fun NowPlayingScreen(
                     }
                     FrostedTransportButton(
                         size = 56.dp,
-                        onClick = onNext,
+                        onClick = {
+                            skipDirection = 1
+                            view.surTick()
+                            onNext()
+                        },
                     ) {
                         Icon(
                             Icons.Rounded.SkipNext,
