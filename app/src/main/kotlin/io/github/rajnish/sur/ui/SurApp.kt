@@ -45,6 +45,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -119,7 +120,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -134,9 +134,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -508,134 +508,113 @@ fun SurApp(
             }
         }
 
-        if (showQueueSheet) {
-            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-            ModalBottomSheet(
-                onDismissRequest = { showQueueSheet = false },
-                sheetState = sheetState,
-                containerColor = Color(0xFF14141E),
-                contentColor = Color(0xFFF3F2F8),
-            ) {
-                QueueSheetContent(
-                    queue = state.queue,
-                    activeIndex = state.queuePosition,
-                    radioEnabled = state.radioEnabled,
-                    accent = accent,
-                    onToggleRadio = viewModel::toggleRadio,
-                    onMove = viewModel::moveQueueItem,
-                    onRemove = viewModel::removeQueueItem,
-                    onJump = { idx ->
-                        viewModel.jumpToQueueIndex(idx)
-                        showQueueSheet = false
-                    },
-                )
-            }
+        SurBottomSheet(
+            visible = showQueueSheet,
+            onDismiss = { showQueueSheet = false },
+        ) {
+            QueueSheetContent(
+                queue = state.queue,
+                activeIndex = state.queuePosition,
+                radioEnabled = state.radioEnabled,
+                accent = accent,
+                onToggleRadio = viewModel::toggleRadio,
+                onMove = viewModel::moveQueueItem,
+                onRemove = viewModel::removeQueueItem,
+                onJump = { idx ->
+                    viewModel.jumpToQueueIndex(idx)
+                    showQueueSheet = false
+                },
+            )
         }
 
-        if (showSleepSheet) {
-            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-            ModalBottomSheet(
-                onDismissRequest = { showSleepSheet = false },
-                sheetState = sheetState,
-                containerColor = Color(0xFF14141E),
-                contentColor = Color(0xFFF3F2F8),
-            ) {
-                SleepTimerSheetContent(
-                    sleepTimer = state.sleepTimer,
-                    crossfadeSecs = state.crossfadeSecs,
-                    skipSilence = state.skipSilence,
-                    hasCurrentTrack = state.currentTrack != null,
-                    accent = accent,
-                    onSelectMinutes = { mins ->
-                        viewModel.setSleepTimerMinutes(mins)
-                        showSleepSheet = false
-                    },
-                    onSelectEndOfTrack = {
-                        viewModel.setSleepTimerEndOfTrack()
-                        showSleepSheet = false
-                    },
-                    onCancelTimer = {
-                        viewModel.cancelSleepTimer()
-                        showSleepSheet = false
-                    },
-                    onCycleCrossfade = viewModel::cycleCrossfade,
-                    onToggleSkipSilence = viewModel::toggleSkipSilence,
-                    onAddCurrentToPlaylist = {
-                        showSleepSheet = false
-                        playlistPickerTrack = state.currentTrack
-                    },
-                )
-            }
+        SurBottomSheet(
+            visible = showSleepSheet,
+            onDismiss = { showSleepSheet = false },
+        ) {
+            SleepTimerSheetContent(
+                sleepTimer = state.sleepTimer,
+                crossfadeSecs = state.crossfadeSecs,
+                skipSilence = state.skipSilence,
+                hasCurrentTrack = state.currentTrack != null,
+                accent = accent,
+                onSelectMinutes = { mins ->
+                    viewModel.setSleepTimerMinutes(mins)
+                    showSleepSheet = false
+                },
+                onSelectEndOfTrack = {
+                    viewModel.setSleepTimerEndOfTrack()
+                    showSleepSheet = false
+                },
+                onCancelTimer = {
+                    viewModel.cancelSleepTimer()
+                    showSleepSheet = false
+                },
+                onCycleCrossfade = viewModel::cycleCrossfade,
+                onToggleSkipSilence = viewModel::toggleSkipSilence,
+                onAddCurrentToPlaylist = {
+                    showSleepSheet = false
+                    playlistPickerTrack = state.currentTrack
+                },
+            )
         }
 
-        if (showSettingsSheet) {
-            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-            ModalBottomSheet(
-                onDismissRequest = { showSettingsSheet = false },
-                sheetState = sheetState,
-                containerColor = Color(0xFF14141E),
-                contentColor = Color(0xFFF3F2F8),
-            ) {
-                SettingsSheetContent(
-                    updateState = state.updateState,
-                    soundProfile = state.soundProfile,
-                    crossfadeSecs = state.crossfadeSecs,
-                    skipSilence = state.skipSilence,
-                    radioEnabled = state.radioEnabled,
-                    syncState = state.syncServerState,
-                    accent = accent,
-                    onCheckUpdate = viewModel::checkForAppUpdate,
-                    onDownloadUpdate = viewModel::downloadAndInstallUpdate,
-                    onCycleSoundProfile = {
-                        showSettingsSheet = false
-                        showAudioStudioSheet = true
-                    },
-                    onCycleCrossfade = viewModel::cycleCrossfade,
-                    onToggleSkipSilence = viewModel::toggleSkipSilence,
-                    onToggleRadio = viewModel::toggleRadio,
-                    onToggleSyncServer = viewModel::toggleSyncServer,
-                    onClearCache = viewModel::clearAppCache,
-                )
-            }
+        SurBottomSheet(
+            visible = showSettingsSheet,
+            onDismiss = { showSettingsSheet = false },
+        ) {
+            SettingsSheetContent(
+                updateState = state.updateState,
+                soundProfile = state.soundProfile,
+                crossfadeSecs = state.crossfadeSecs,
+                skipSilence = state.skipSilence,
+                radioEnabled = state.radioEnabled,
+                syncState = state.syncServerState,
+                accent = accent,
+                onCheckUpdate = viewModel::checkForAppUpdate,
+                onDownloadUpdate = viewModel::downloadAndInstallUpdate,
+                onCycleSoundProfile = {
+                    showSettingsSheet = false
+                    showAudioStudioSheet = true
+                },
+                onCycleCrossfade = viewModel::cycleCrossfade,
+                onToggleSkipSilence = viewModel::toggleSkipSilence,
+                onToggleRadio = viewModel::toggleRadio,
+                onToggleSyncServer = viewModel::toggleSyncServer,
+                onClearCache = viewModel::clearAppCache,
+            )
         }
 
-        if (showAudioStudioSheet) {
-            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-            ModalBottomSheet(
-                onDismissRequest = { showAudioStudioSheet = false },
-                sheetState = sheetState,
-                containerColor = Color(0xFF14141E),
-                contentColor = Color(0xFFF3F2F8),
-            ) {
-                AudioStudioSheetContent(
-                    config = state.audioConfig,
-                    signalInfo = state.signalInfo,
-                    outputRoute = state.outputRoute,
-                    codecBadge = state.currentTrack?.codecBadge.orEmpty(),
-                    bitrateKbps = state.currentBitrateKbps,
-                    accent = accent,
-                    onSelectProfile = viewModel::setSoundProfile,
-                    onSetBand = viewModel::setCustomEqBand,
-                    onApplyPreset = viewModel::applyHeadphonePreset,
-                    onImportAutoEq = viewModel::importAutoEqText,
-                    onResetEq = viewModel::resetCustomEq,
-                    onSetStereoWidth = viewModel::setStereoWidth,
-                    onSetCrossfeed = viewModel::setCrossfeedMode,
-                    onToggleLoudnessNorm = viewModel::toggleLoudnessNorm,
-                    onToggleBitPerfectUsb = viewModel::toggleBitPerfectUsb,
-                    onToggleAnalogWarmth = viewModel::toggleAnalogWarmth,
-                )
-            }
+        SurBottomSheet(
+            visible = showAudioStudioSheet,
+            onDismiss = { showAudioStudioSheet = false },
+        ) {
+            AudioStudioSheetContent(
+                config = state.audioConfig,
+                signalInfo = state.signalInfo,
+                outputRoute = state.outputRoute,
+                codecBadge = state.currentTrack?.codecBadge.orEmpty(),
+                bitrateKbps = state.currentBitrateKbps,
+                accent = accent,
+                onSelectProfile = viewModel::setSoundProfile,
+                onSetBand = viewModel::setCustomEqBand,
+                onApplyPreset = viewModel::applyHeadphonePreset,
+                onImportAutoEq = viewModel::importAutoEqText,
+                onResetEq = viewModel::resetCustomEq,
+                onSetStereoWidth = viewModel::setStereoWidth,
+                onSetCrossfeed = viewModel::setCrossfeedMode,
+                onToggleLoudnessNorm = viewModel::toggleLoudnessNorm,
+                onToggleBitPerfectUsb = viewModel::toggleBitPerfectUsb,
+                onToggleAnalogWarmth = viewModel::toggleAnalogWarmth,
+            )
         }
 
-        playlistPickerTrack?.let { targetTrack ->
-            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-            ModalBottomSheet(
-                onDismissRequest = { playlistPickerTrack = null },
-                sheetState = sheetState,
-                containerColor = Color(0xFF14141E),
-                contentColor = Color(0xFFF3F2F8),
-            ) {
+        var lastPickerTrack by remember { mutableStateOf<SurTrack?>(null) }
+        if (playlistPickerTrack != null) lastPickerTrack = playlistPickerTrack
+        SurBottomSheet(
+            visible = playlistPickerTrack != null,
+            onDismiss = { playlistPickerTrack = null },
+        ) {
+            lastPickerTrack?.let { targetTrack ->
                 PlaylistPickerSheetContent(
                     track = targetTrack,
                     playlists = state.playlists,
@@ -653,14 +632,13 @@ fun SurApp(
             }
         }
 
-        state.importedPlaylist?.let { imported ->
-            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-            ModalBottomSheet(
-                onDismissRequest = viewModel::dismissImportedPlaylist,
-                sheetState = sheetState,
-                containerColor = Color(0xFF14141E),
-                contentColor = Color(0xFFF3F2F8),
-            ) {
+        var lastImportedPlaylist by remember { mutableStateOf<SurPlaylistImport?>(null) }
+        if (state.importedPlaylist != null) lastImportedPlaylist = state.importedPlaylist
+        SurBottomSheet(
+            visible = state.importedPlaylist != null,
+            onDismiss = viewModel::dismissImportedPlaylist,
+        ) {
+            lastImportedPlaylist?.let { imported ->
                 ImportedPlaylistSheetContent(
                     imported = imported,
                     accent = accent,
@@ -4065,7 +4043,14 @@ private fun SettingsSheetContent(
                         .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Audio Studio · 64-bit DSP", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Audio Studio", color = Color.White, fontWeight = FontWeight.Medium)
+                        Text(
+                            "64-bit DSP · 10-band EQ · AutoEQ",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Text(soundProfile.label, color = accent, fontWeight = FontWeight.SemiBold)
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
@@ -4081,12 +4066,13 @@ private fun SettingsSheetContent(
                     Text(if (crossfadeSecs > 0) "${crossfadeSecs}s" else "Off", color = accent, fontWeight = FontWeight.SemiBold)
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                val switchColors = surSwitchColors(accent)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("Skip Silence", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                    Switch(checked = skipSilence, onCheckedChange = { onToggleSkipSilence() })
+                    Switch(checked = skipSilence, onCheckedChange = { onToggleSkipSilence() }, colors = switchColors)
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
                 Row(
@@ -4094,7 +4080,7 @@ private fun SettingsSheetContent(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("Auto-Radio Up Next", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                    Switch(checked = radioEnabled, onCheckedChange = { onToggleRadio() })
+                    Switch(checked = radioEnabled, onCheckedChange = { onToggleRadio() }, colors = switchColors)
                 }
             }
         }
@@ -4121,7 +4107,7 @@ private fun SettingsSheetContent(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = syncState.running, onCheckedChange = { onToggleSyncServer() })
+                    Switch(checked = syncState.running, onCheckedChange = { onToggleSyncServer() }, colors = surSwitchColors(accent))
                 }
                 if (syncState.running) {
                     Text(
@@ -4366,6 +4352,123 @@ private fun ArtworkThumbnail(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+    }
+}
+
+@Composable
+internal fun surSwitchColors(accent: Color) = SwitchDefaults.colors(
+    checkedThumbColor = Color(0xFF0A0A0F),
+    checkedTrackColor = accent,
+    uncheckedThumbColor = Color.White.copy(alpha = 0.65f),
+    uncheckedTrackColor = Color(0xFF242434),
+    uncheckedBorderColor = Color.White.copy(alpha = 0.14f),
+)
+
+/**
+ * Pure in-window Compose bottom sheet (no separate Android Dialog window).
+ * Completely immune to Android 15/16 & Samsung One UI live status-bar inset ticks
+ * (e.g., active calls or screen recording pills) that cause Material 3 ModalBottomSheet to bounce.
+ */
+@Composable
+private fun SurBottomSheet(
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val dismissThresholdPx = with(density) { 105.dp.toPx() }
+    var dragOffsetPx by remember(visible) { mutableFloatStateOf(0f) }
+    val animatedDragY by animateFloatAsState(
+        targetValue = dragOffsetPx,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "sur_sheet_drag",
+    )
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(150)),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.62f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                color = Color(0xFF14141E),
+                contentColor = Color(0xFFF3F2F8),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(top = 24.dp)
+                    .animateEnterExit(
+                        enter = slideInVertically(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow,
+                            ),
+                            initialOffsetY = { it },
+                        ),
+                        exit = slideOutVertically(
+                            animationSpec = tween(170, easing = FastOutSlowInEasing),
+                            targetOffsetY = { it },
+                        ),
+                    )
+                    .graphicsLayer {
+                        translationY = animatedDragY.coerceAtLeast(0f)
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(Unit) {
+                                detectVerticalDragGestures(
+                                    onDragEnd = {
+                                        if (dragOffsetPx > dismissThresholdPx) {
+                                            view.surTick()
+                                            onDismiss()
+                                        }
+                                        dragOffsetPx = 0f
+                                    },
+                                    onDragCancel = { dragOffsetPx = 0f },
+                                    onVerticalDrag = { _, dragAmount ->
+                                        dragOffsetPx = (dragOffsetPx + dragAmount).coerceAtLeast(0f)
+                                    },
+                                )
+                            }
+                            .padding(top = 12.dp, bottom = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(38.dp)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White.copy(alpha = 0.28f)),
+                        )
+                    }
+                    content()
+                }
+            }
         }
     }
 }

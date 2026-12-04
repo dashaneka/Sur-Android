@@ -503,6 +503,7 @@ fun AudioStudioSheetContent(
                 HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
 
                 // EBU R128 Loudness Normalization
+                val studioSwitchColors = surSwitchColors(accent)
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("EBU R128 Loudness Leveling", color = Color.White, fontWeight = FontWeight.Medium)
@@ -512,7 +513,11 @@ fun AudioStudioSheetContent(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = config.loudnessNorm, onCheckedChange = { onToggleLoudnessNorm() })
+                    Switch(
+                        checked = config.loudnessNorm,
+                        onCheckedChange = { onToggleLoudnessNorm() },
+                        colors = studioSwitchColors,
+                    )
                 }
 
                 HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
@@ -531,6 +536,7 @@ fun AudioStudioSheetContent(
                         checked = config.analogWarmth,
                         enabled = !isPureBypass,
                         onCheckedChange = { onToggleAnalogWarmth() },
+                        colors = studioSwitchColors,
                     )
                 }
 
@@ -545,7 +551,11 @@ fun AudioStudioSheetContent(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Switch(checked = config.bitPerfectUsb, onCheckedChange = { onToggleBitPerfectUsb() })
+                        Switch(
+                            checked = config.bitPerfectUsb,
+                            onCheckedChange = { onToggleBitPerfectUsb() },
+                            colors = studioSwitchColors,
+                        )
                     }
                 }
             }

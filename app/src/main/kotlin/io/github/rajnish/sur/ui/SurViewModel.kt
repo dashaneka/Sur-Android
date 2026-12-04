@@ -602,7 +602,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     fun seekBy(deltaMs: Long) { SurPlaybackHub.seekBy(deltaMs) }
     fun skipNext() { SurPlaybackHub.skipNext() }
     fun skipPrevious() { SurPlaybackHub.skipPrevious() }
-    fun toggleRadio() { SurPlaybackHub.toggleRadio() }
+    fun toggleRadio() { ensureAudioService(); SurPlaybackHub.toggleRadio() }
     private fun ensureAudioService() {
         if (SurPlaybackHub.service == null) connectPlaybackService()
     }
@@ -630,11 +630,11 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleLoudnessNorm() { ensureAudioService(); SurPlaybackHub.toggleLoudnessNorm() }
     fun toggleBitPerfectUsb() { ensureAudioService(); SurPlaybackHub.toggleBitPerfectUsb() }
     fun toggleAnalogWarmth() { ensureAudioService(); SurPlaybackHub.toggleAnalogWarmth() }
-    fun cycleCrossfade() { SurPlaybackHub.cycleCrossfade() }
-    fun toggleSkipSilence() { SurPlaybackHub.toggleSkipSilence() }
-    fun setSleepTimerMinutes(minutes: Int) { SurPlaybackHub.setSleepTimerMinutes(minutes) }
-    fun setSleepTimerEndOfTrack() { SurPlaybackHub.setSleepTimerEndOfTrack() }
-    fun cancelSleepTimer() { SurPlaybackHub.cancelSleepTimer() }
+    fun cycleCrossfade() { ensureAudioService(); SurPlaybackHub.cycleCrossfade() }
+    fun toggleSkipSilence() { ensureAudioService(); SurPlaybackHub.toggleSkipSilence() }
+    fun setSleepTimerMinutes(minutes: Int) { ensureAudioService(); SurPlaybackHub.setSleepTimerMinutes(minutes) }
+    fun setSleepTimerEndOfTrack() { ensureAudioService(); SurPlaybackHub.setSleepTimerEndOfTrack() }
+    fun cancelSleepTimer() { ensureAudioService(); SurPlaybackHub.cancelSleepTimer() }
 
     fun toggleFavorite(track: SurTrack) {
         viewModelScope.launch {
