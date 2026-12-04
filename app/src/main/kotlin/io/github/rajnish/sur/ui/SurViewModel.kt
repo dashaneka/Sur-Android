@@ -163,6 +163,7 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
         refreshLibrary()
         startPositionTicker()
         viewModelScope.launch(Dispatchers.IO) {
+            YouTubeRepository.attachCacheDir(appContext.cacheDir)
             YouTubeRepository.prewarmNetwork()
         }
     }
@@ -426,25 +427,35 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Finger-down speculative pre-resolve: fires the millisecond a finger touches down (~100ms BEFORE
-     * onClick fires!) so even uncached tracks further down the list start nearly instantaneously.
+     * Finger-down speculative pre-resolve + audio head pre-buffer: fires the millisecond a finger
+     * touches down (~100ms BEFORE onClick fires!) anywhere in Search, Quick Picks, History, or Favorites.
      */
     fun prewarmOnTouch(pageUrl: String?) {
         if (pageUrl.isNullOrBlank()) return
         if (pageUrl in _uiState.value.savedUrls) return
         val slowNet = YouTubeRepository.isSlowConnection(appContext)
-        if (YouTubeRepository.peekCachedResolved(pageUrl, preferM4a = false, lowBandwidth = slowNet) != null) return
+        val already = YouTubeRepository.peekCachedResolved(pageUrl, preferM4a = false, lowBandwidth = slowNet)
+        if (already != null) {
+            if (!slowNet) {
+                SurPlaybackHub.prebufferAudioHead(pageUrl, already.streamUrl, already.codecBadge, 64L * 1024L)
+            }
+            return
+        }
         if (touchedWarmUrls.size > 64) touchedWarmUrls.clear()
         if (!touchedWarmUrls.add(pageUrl)) return
         viewModelScope.launch(Dispatchers.IO) {
             val resolved = ytRepo.warmResolve(pageUrl, lowBandwidth = slowNet)
             if (resolved != null && !slowNet) {
-                SurPlaybackHub.prebufferAudioHead(pageUrl, resolved.streamUrl, resolved.codecBadge)
+                SurPlaybackHub.prebufferAudioHead(pageUrl, resolved.streamUrl, resolved.codecBadge, 64L * 1024L)
             }
         }
     }
 
-    /** Silently pre-resolves currently visible Search results as the user scrolls! */
+    /**
+     * Rolling on-screen audio pre-buffer (TikTok/Reels style): whenever scrolling settles for 120ms,
+     * resolves AND pre-buffers the first 64 KB (~4s Opus) of all 5 currently visible Search songs
+     * into local SSD SimpleCache, while immediately cancelling off-screen pre-buffers!
+     */
     fun prewarmVisibleSearchResults(pageUrls: List<String>) {
         if (pageUrls.isEmpty()) return
         val slowNet = YouTubeRepository.isSlowConnection(appContext)
@@ -452,15 +463,27 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
         val saved = _uiState.value.savedUrls
         val targets = pageUrls.asSequence()
             .filter { it.isNotBlank() && it !in saved }
-            .filter { YouTubeRepository.peekCachedResolved(it, preferM4a = false, lowBandwidth = false) == null }
-            .take(4)
+            .distinct()
+            .take(5)
             .toList()
         if (targets.isEmpty()) return
         viewportWarmJob?.cancel()
         viewportWarmJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(180L)
+            delay(120L)
+            SurPlaybackHub.cancelStalePrebuffers(targets.toSet())
             targets.forEach { url ->
-                launch { ytRepo.warmResolve(url, lowBandwidth = false) }
+                launch {
+                    val resolved = YouTubeRepository.peekCachedResolved(url, preferM4a = false, lowBandwidth = false)
+                        ?: ytRepo.warmResolve(url, lowBandwidth = false)
+                    if (resolved != null) {
+                        SurPlaybackHub.prebufferAudioHead(
+                            pageUrl = url,
+                            streamUrl = resolved.streamUrl,
+                            codecBadge = resolved.codecBadge,
+                            bytes = 64L * 1024L,
+                        )
+                    }
+                }
             }
         }
     }

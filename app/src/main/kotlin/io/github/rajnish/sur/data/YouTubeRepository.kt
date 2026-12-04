@@ -23,6 +23,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -76,6 +78,7 @@ class YouTubeRepository {
         private val VIDEO_ID_REGEX = Regex("""(?:[?&]v=|youtu\.be/|youtube\.com/(?:shorts|embed|live)/)([A-Za-z0-9_-]{11})""")
         private val fastJson = Json { ignoreUnknownKeys = true }
 
+        @Serializable
         private data class AudioCandidate(
             val url: String,
             val isOpus: Boolean,
@@ -86,15 +89,59 @@ class YouTubeRepository {
             val badge: String,
         )
 
+        @Serializable
         private data class CachedExtraction(
             val streams: List<AudioCandidate>,
             val title: String,
             val artist: String,
             val durationMs: Long,
             val thumbnailUrl: String?,
-            val related: List<SurSearchResult>,
+            @kotlinx.serialization.Transient val related: List<SurSearchResult> = emptyList(),
             val fetchedAtMs: Long,
         )
+
+        private const val PERSISTENT_STREAM_TTL_MS = 25 * 60_000L
+
+        @Volatile
+        private var persistentCacheFile: File? = null
+
+        fun attachCacheDir(cacheDir: File) {
+            if (persistentCacheFile != null) return
+            val file = File(cacheDir, "sur_stream_urls.json")
+            persistentCacheFile = file
+            if (!file.exists()) return
+            try {
+                val now = System.currentTimeMillis()
+                val loaded = fastJson.decodeFromString<Map<String, CachedExtraction>>(file.readText())
+                for ((k, v) in loaded) {
+                    if (now - v.fetchedAtMs < PERSISTENT_STREAM_TTL_MS && v.streams.isNotEmpty()) {
+                        streamCache.putIfAbsent(k, v)
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore corrupt/stale cache file
+            }
+        }
+
+        private fun persistStreamCacheSnapshot() {
+            val file = persistentCacheFile ?: return
+            try {
+                val now = System.currentTimeMillis()
+                val fresh = streamCache.entries
+                    .filter { now - it.value.fetchedAtMs < PERSISTENT_STREAM_TTL_MS }
+                    .sortedByDescending { it.value.fetchedAtMs }
+                    .take(32)
+                    .associate { it.key to it.value }
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(fastJson.encodeToString(fresh))
+                if (!tmp.renameTo(file)) {
+                    file.writeText(tmp.readText())
+                    tmp.delete()
+                }
+            } catch (_: Exception) {
+                // Best-effort disk cache
+            }
+        }
 
         private data class CachedSearch(
             val results: List<SurSearchResult>,
@@ -192,18 +239,23 @@ class YouTubeRepository {
             }
         }
 
-        /** Pre-warms NewPipe + DNS/TLS/HTTP2 socket to YouTube so first search & stream are instant. */
+        /** Pre-warms NewPipe + DNS/TLS/HTTP2 sockets to YouTube & Autocomplete so first keystroke & stream are instant. */
         fun prewarmNetwork() {
             ensureInit()
-            try {
-                val req = OkRequest.Builder()
-                    .url("https://www.youtube.com/generate_204")
-                    .head()
-                    .header("User-Agent", USER_AGENT)
-                    .build()
-                sharedHttpClient.newCall(req).execute().close()
-            } catch (_: Exception) {
-                // Best-effort warmup
+            listOf(
+                "https://www.youtube.com/generate_204",
+                "https://suggestqueries.google.com/generate_204",
+            ).forEach { target ->
+                try {
+                    val req = OkRequest.Builder()
+                        .url(target)
+                        .head()
+                        .header("User-Agent", USER_AGENT)
+                        .build()
+                    sharedHttpClient.newCall(req).execute().close()
+                } catch (_: Exception) {
+                    // Best-effort warmup
+                }
             }
         }
 
@@ -703,6 +755,7 @@ class YouTubeRepository {
 
                     if (streamCache.size >= 32) streamCache.clear()
                     streamCache[pageUrl] = fresh
+                    persistStreamCacheSnapshot()
                     deferred.complete(fresh)
                     fresh
                 } catch (e: Throwable) {

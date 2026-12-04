@@ -440,6 +440,7 @@ fun SurApp(
                                 viewModel.playHistoryItem(item)
                             },
                             onPlayNext = viewModel::playNextTrack,
+                            onWarmTouch = viewModel::prewarmOnTouch,
                             onPlayDownloaded = { list, idx ->
                                 viewModel.playQueue(list, idx)
                             },
@@ -1053,7 +1054,13 @@ private fun LibraryTab(
                         )
                     }
                     itemsIndexed(state.historyItems.take(8), key = { i, h -> "${h.id}:$i" }) { _, item ->
-                        HistoryRow(item = item, isSavedOffline = item.pageUrl != null && item.pageUrl in state.savedUrls, accent = accent, onClick = { onPlayHistory(item) })
+                        HistoryRow(
+                            item = item,
+                            isSavedOffline = item.pageUrl != null && item.pageUrl in state.savedUrls,
+                            accent = accent,
+                            onWarmTouch = { if (item.isOnline) onWarmTouch(item.pageUrl) },
+                            onClick = { onPlayHistory(item) },
+                        )
                     }
                 } else if (state.deviceTracks.isNotEmpty()) {
                     item {
@@ -1120,6 +1127,7 @@ private fun LibraryTab(
                             isActive = state.currentTrack?.id == track.id,
                             isPlaying = state.isPlaying,
                             accent = accent,
+                            onWarmTouch = { if (track.isOnline) onWarmTouch(track.pageUrl) },
                             onClick = { onPlayTracks(favTracks, idx) },
                             trailingContent = {
                                 IconButton(onClick = { onToggleFavorite(track) }, modifier = Modifier.size(34.dp)) {
@@ -1212,6 +1220,7 @@ private fun LibraryTab(
                                             isActive = state.currentTrack?.id == track.id,
                                             isPlaying = state.isPlaying,
                                             accent = accent,
+                                            onWarmTouch = { if (track.isOnline) onWarmTouch(track.pageUrl) },
                                             onClick = { onPlayTracks(plTracks, idx) },
                                             trailingContent = {
                                                 IconButton(
@@ -1269,6 +1278,7 @@ private fun LibraryTab(
                             isActive = state.currentTrack?.id == track.id,
                             isPlaying = state.isPlaying,
                             accent = accent,
+                            onWarmTouch = { if (track.isOnline) onWarmTouch(track.pageUrl) },
                             onClick = { onPlayTracks(topTracks, idx) },
                             trailingContent = {
                                 Surface(
@@ -1816,6 +1826,7 @@ private fun HistoryTab(
     accent: Color,
     onPlayHistory: (SurHistoryItem) -> Unit,
     onPlayNext: (SurTrack) -> Unit,
+    onWarmTouch: (String?) -> Unit,
     onPlayDownloaded: (List<SurTrack>, Int) -> Unit,
     onClearHistory: () -> Unit,
 ) {
@@ -1900,6 +1911,7 @@ private fun HistoryTab(
                                 item = item,
                                 isSavedOffline = item.pageUrl != null && item.pageUrl in state.savedUrls,
                                 accent = accent,
+                                onWarmTouch = { if (item.isOnline) onWarmTouch(item.pageUrl) },
                                 onClick = { onPlayHistory(item) },
                             )
                         }
@@ -2052,8 +2064,10 @@ private fun TrackRow(
     accent: Color,
     onClick: () -> Unit,
     isPlaying: Boolean = true,
+    onWarmTouch: () -> Unit = {},
     trailingContent: (@Composable () -> Unit)? = null,
 ) {
+    val view = LocalView.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val pressScale by animateFloatAsState(
@@ -2080,8 +2094,27 @@ private fun TrackRow(
                 scaleX = pressScale
                 scaleY = pressScale
             }
+            .then(
+                if (track.isOnline && !track.pageUrl.isNullOrBlank()) {
+                    Modifier.pointerInput(track.pageUrl) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            onWarmTouch()
+                        }
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .clip(RoundedCornerShape(14.dp))
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    view.surTick()
+                    onClick()
+                },
+            ),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -2136,16 +2169,27 @@ private fun HistoryRow(
     item: SurHistoryItem,
     isSavedOffline: Boolean,
     accent: Color,
+    onWarmTouch: () -> Unit = {},
     onClick: () -> Unit,
 ) {
+    val view = LocalView.current
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = Color(0xFF14141E),
         contentColor = Color(0xFFF3F2F8),
         modifier = Modifier
             .fillMaxWidth()
+            .pointerInput(item.pageUrl) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    onWarmTouch()
+                }
+            }
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
+            .clickable(onClick = {
+                view.surTick()
+                onClick()
+            }),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
