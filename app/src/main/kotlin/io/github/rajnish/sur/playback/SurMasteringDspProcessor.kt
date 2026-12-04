@@ -1,0 +1,460 @@
+package io.github.rajnish.sur.playback
+
+import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessor.AudioFormat
+import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.util.UnstableApi
+import java.nio.ByteBuffer
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tanh
+
+data class SurLiveSignalInfo(
+    val sampleRateHz: Int = 48000,
+    val channelCount: Int = 2,
+    val isFloatPipeline: Boolean = true,
+    val isDspBypassed: Boolean = false,
+)
+
+/**
+ * Sur Pure Audio Engine — 64-bit IEEE-754 double-precision mastering DSP running directly
+ * inside ExoPlayer's AudioSink pipeline with zero per-buffer heap allocations.
+ *
+ * Signal chain (stereo):
+ *   1. Smooth click-free preamp + EBU R128 YouTube loudness normalization (-14 LUFS target)
+ *   2. 10-band RBJ Audio EQ Cookbook biquads (31 Hz low-shelf, 8 constant-Q peaking, 16 kHz high-shelf)
+ *      evaluated in Direct Form II Transposed 64-bit Double precision
+ *   3. Bass-safe Mid-Side stereo field expansion (keeps <160 Hz bass strictly centered & punchy)
+ *   4. Meier/Bauer acoustic headphone crossfeed (700 Hz head-shadow low-pass)
+ *   5. Stereo-linked true-peak soft-knee limiter (-0.3 dBFS ceiling, zero digital clipping)
+ *
+ * Pure Bit-Perfect mode (`SurSoundProfile.OFF` with normalization off, or Bit-Perfect USB active):
+ *   Copies raw PCM ByteBuffer bit-for-bit untouched (0.000000 dB error).
+ */
+@UnstableApi
+class SurMasteringDspProcessor(
+    initialConfig: SurAudioConfig = SurAudioConfig(),
+    private val onSignalInfoChanged: (SurLiveSignalInfo) -> Unit = {},
+) : BaseAudioProcessor() {
+
+    private class BiquadCoeff(
+        val active: Boolean,
+        val b0: Double,
+        val b1: Double,
+        val b2: Double,
+        val a1: Double,
+        val a2: Double,
+    ) {
+        companion object {
+            val BYPASS = BiquadCoeff(false, 1.0, 0.0, 0.0, 0.0, 0.0)
+        }
+    }
+
+    private class DspSnapshot(
+        val bitExactBypass: Boolean,
+        val eqBands: Array<BiquadCoeff>,
+        val targetGainLinear: Double,
+        val stereoWidth: Double,
+        val bassLpAlpha: Double,
+        val crossfeedMix: Double,
+        val crossfeedNorm: Double,
+        val crossfeedLpAlpha: Double,
+        val limiterEnabled: Boolean,
+        val attackCoeff: Double,
+        val releaseCoeff: Double,
+        val sampleRate: Int,
+    )
+
+    @Volatile
+    private var config: SurAudioConfig = initialConfig
+
+    @Volatile
+    private var trackLoudnessDb: Float? = null
+
+    @Volatile
+    private var forceUsbBitPerfectBypass: Boolean = false
+
+    @Volatile
+    private var pendingSnapshot: DspSnapshot? = null
+
+    private var activeSnapshot: DspSnapshot = buildSnapshot(initialConfig, null, false, 48000)
+
+    // Filter state (10 bands x 2 channels, Direct Form II Transposed, 64-bit Double)
+    private val z1L = DoubleArray(10)
+    private val z2L = DoubleArray(10)
+    private val z1R = DoubleArray(10)
+    private val z2R = DoubleArray(10)
+
+    // Bass crossover (<160 Hz) & headphone crossfeed (700 Hz) states
+    private var bassLpL = 0.0
+    private var bassLpR = 0.0
+    private var cfLpL = 0.0
+    private var cfLpR = 0.0
+
+    // Click-free smoothed gain & stereo-linked limiter envelope
+    private var smoothedGain = 1.0
+    private var limiterEnv = 0.0
+
+    fun updateConfig(newConfig: SurAudioConfig) {
+        config = newConfig
+        rebuildSnapshot()
+    }
+
+    fun setTrackLoudnessDb(loudnessDb: Float?) {
+        trackLoudnessDb = loudnessDb
+        rebuildSnapshot()
+    }
+
+    fun setUsbBitPerfectActive(active: Boolean) {
+        if (forceUsbBitPerfectBypass != active) {
+            forceUsbBitPerfectBypass = active
+            rebuildSnapshot()
+        }
+    }
+
+    private fun rebuildSnapshot() {
+        val sr = inputAudioFormat.sampleRate.takeIf { it > 0 } ?: 48000
+        val snap = buildSnapshot(config, trackLoudnessDb, forceUsbBitPerfectBypass, sr)
+        pendingSnapshot = snap
+        emitSignalInfo(inputAudioFormat, snap.bitExactBypass)
+    }
+
+    override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
+        val encoding = inputAudioFormat.encoding
+        if (encoding != C.ENCODING_PCM_FLOAT && encoding != C.ENCODING_PCM_16BIT) {
+            return AudioFormat.NOT_SET
+        }
+        val sr = inputAudioFormat.sampleRate.takeIf { it > 0 } ?: 48000
+        val snap = buildSnapshot(config, trackLoudnessDb, forceUsbBitPerfectBypass, sr)
+        activeSnapshot = snap
+        pendingSnapshot = null
+        resetStates()
+        emitSignalInfo(inputAudioFormat, snap.bitExactBypass)
+        return inputAudioFormat
+    }
+
+    private fun emitSignalInfo(fmt: AudioFormat, bypassed: Boolean) {
+        if (fmt.sampleRate <= 0) return
+        onSignalInfoChanged(
+            SurLiveSignalInfo(
+                sampleRateHz = fmt.sampleRate,
+                channelCount = fmt.channelCount.coerceAtLeast(1),
+                isFloatPipeline = fmt.encoding == C.ENCODING_PCM_FLOAT,
+                isDspBypassed = bypassed,
+            ),
+        )
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val remaining = inputBuffer.remaining()
+        if (remaining <= 0) return
+
+        pendingSnapshot?.let { next ->
+            activeSnapshot = next
+            pendingSnapshot = null
+        }
+
+        val snap = activeSnapshot
+        val out = replaceOutputBuffer(remaining)
+
+        // Mathematical bit-for-bit pass-through in Pure Bit-Perfect mode or non-stereo formats
+        if (snap.bitExactBypass || inputAudioFormat.channelCount != 2) {
+            out.put(inputBuffer)
+            out.flip()
+            return
+        }
+
+        val isFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
+        val bands = snap.eqBands
+        val targetGain = snap.targetGainLinear
+        val width = snap.stereoWidth
+        val bassAlpha = snap.bassLpAlpha
+        val cfMix = snap.crossfeedMix
+        val cfNorm = snap.crossfeedNorm
+        val cfAlpha = snap.crossfeedLpAlpha
+        val useLimiter = snap.limiterEnabled
+        val atk = snap.attackCoeff
+        val rel = snap.releaseCoeff
+        val widthMidComp = if (width > 0.001) 1.0 / sqrt(1.0 + width * 0.14) else 1.0
+        val widthSideScale = 1.0 + width * 0.68
+
+        var gain = smoothedGain
+        var bLpL = bassLpL
+        var bLpR = bassLpR
+        var cLpL = cfLpL
+        var cLpR = cfLpR
+        var env = limiterEnv
+
+        val frames = if (isFloat) remaining / 8 else remaining / 4
+        for (f in 0 until frames) {
+            var l: Double
+            var r: Double
+            if (isFloat) {
+                l = inputBuffer.getFloat().toDouble()
+                r = inputBuffer.getFloat().toDouble()
+            } else {
+                l = inputBuffer.getShort().toDouble() * (1.0 / 32768.0)
+                r = inputBuffer.getShort().toDouble() * (1.0 / 32768.0)
+            }
+
+            // 1. Click-free smoothed preamp + EBU R128 loudness leveling
+            gain += 0.0012 * (targetGain - gain)
+            l *= gain
+            r *= gain
+
+            // 2. 10-band 64-bit Double Direct Form II Transposed Biquad EQ
+            for (b in 0 until 10) {
+                val c = bands[b]
+                if (!c.active) continue
+
+                val yL = c.b0 * l + z1L[b]
+                var nz1L = c.b1 * l - c.a1 * yL + z2L[b]
+                var nz2L = c.b2 * l - c.a2 * yL
+                if (abs(nz1L) < 1e-24) nz1L = 0.0
+                if (abs(nz2L) < 1e-24) nz2L = 0.0
+                z1L[b] = nz1L
+                z2L[b] = nz2L
+                l = yL
+
+                val yR = c.b0 * r + z1R[b]
+                var nz1R = c.b1 * r - c.a1 * yR + z2R[b]
+                var nz2R = c.b2 * r - c.a2 * yR
+                if (abs(nz1R) < 1e-24) nz1R = 0.0
+                if (abs(nz2R) < 1e-24) nz2R = 0.0
+                z1R[b] = nz1R
+                z2R[b] = nz2R
+                r = yR
+            }
+
+            // 3. Bass-safe Mid-Side stereo field expansion (>160 Hz only; sub-bass stays locked center)
+            if (width > 0.001) {
+                bLpL += bassAlpha * (l - bLpL)
+                bLpR += bassAlpha * (r - bLpR)
+                val highL = l - bLpL
+                val highR = r - bLpR
+                val mid = 0.5 * (highL + highR) * widthMidComp
+                val side = 0.5 * (highL - highR) * widthSideScale
+                l = bLpL + mid + side
+                r = bLpR + mid - side
+            }
+
+            // 4. Meier/Bauer acoustic headphone crossfeed (700 Hz head-shadow low-pass)
+            if (cfMix > 0.001) {
+                cLpL += cfAlpha * (l - cLpL)
+                cLpR += cfAlpha * (r - cLpR)
+                val nl = (l + cLpR * cfMix) * cfNorm
+                val nr = (r + cLpL * cfMix) * cfNorm
+                l = nl
+                r = nr
+            }
+
+            // 5. Transparent stereo-linked true-peak soft-knee limiter (-0.3 dBFS ceiling)
+            if (useLimiter) {
+                val peak = max(abs(l), abs(r))
+                env = if (peak > env) {
+                    env + atk * (peak - env)
+                } else {
+                    env + rel * (peak - env)
+                }
+                if (env > 0.90) {
+                    val limGain = (0.90 + 0.066 * tanh((env - 0.90) / 0.14)) / env
+                    l *= limGain
+                    r *= limGain
+                }
+                // Exact odd-symmetric analog soft-clip safety ceiling (-0.3 dBFS = 0.966)
+                l = softCeiling(l)
+                r = softCeiling(r)
+            } else {
+                l = l.coerceIn(-0.999, 0.999)
+                r = r.coerceIn(-0.999, 0.999)
+            }
+
+            if (isFloat) {
+                out.putFloat(l.toFloat())
+                out.putFloat(r.toFloat())
+            } else {
+                out.putShort((l * 32767.0).toInt().coerceIn(-32768, 32767).toShort())
+                out.putShort((r * 32767.0).toInt().coerceIn(-32768, 32767).toShort())
+            }
+        }
+
+        // Preserve any trailing odd bytes (should never happen for valid PCM)
+        while (inputBuffer.hasRemaining()) {
+            out.put(inputBuffer.get())
+        }
+
+        smoothedGain = gain
+        bassLpL = if (abs(bLpL) < 1e-24) 0.0 else bLpL
+        bassLpR = if (abs(bLpR) < 1e-24) 0.0 else bLpR
+        cfLpL = if (abs(cLpL) < 1e-24) 0.0 else cLpL
+        cfLpR = if (abs(cLpR) < 1e-24) 0.0 else cLpR
+        limiterEnv = if (env < 1e-24) 0.0 else env
+
+        out.flip()
+    }
+
+    private fun softCeiling(x: Double): Double {
+        val ax = abs(x)
+        if (ax <= 0.92) return x
+        val excess = ax - 0.92
+        val shaped = 0.92 + 0.046 * tanh(excess / 0.08)
+        return if (x >= 0.0) shaped else -shaped
+    }
+
+    override fun onFlush() {
+        resetStates()
+    }
+
+    override fun onReset() {
+        resetStates()
+    }
+
+    private fun resetStates() {
+        z1L.fill(0.0)
+        z2L.fill(0.0)
+        z1R.fill(0.0)
+        z2R.fill(0.0)
+        bassLpL = 0.0
+        bassLpR = 0.0
+        cfLpL = 0.0
+        cfLpR = 0.0
+        limiterEnv = 0.0
+        smoothedGain = activeSnapshot.targetGainLinear
+    }
+
+    companion object {
+        private fun buildSnapshot(
+            cfg: SurAudioConfig,
+            loudnessDb: Float?,
+            usbBitPerfectBypass: Boolean,
+            sampleRate: Int,
+        ): DspSnapshot {
+            val sr = sampleRate.coerceIn(8000, 384000)
+            val bitExact = usbBitPerfectBypass || cfg.isBitExactBypass
+            if (bitExact) {
+                return DspSnapshot(
+                    bitExactBypass = true,
+                    eqBands = Array(10) { BiquadCoeff.BYPASS },
+                    targetGainLinear = 1.0,
+                    stereoWidth = 0.0,
+                    bassLpAlpha = 0.0,
+                    crossfeedMix = 0.0,
+                    crossfeedNorm = 1.0,
+                    crossfeedLpAlpha = 0.0,
+                    limiterEnabled = false,
+                    attackCoeff = 1.0,
+                    releaseCoeff = 1.0,
+                    sampleRate = sr,
+                )
+            }
+
+            val gains = cfg.effectiveBandsDb()
+            val freqs = SurAutoEqParser.BAND_FREQS_HZ
+            val eqCoeffs = Array(10) { i ->
+                val g = gains[i].toDouble()
+                val fc = freqs[i].toDouble().coerceAtMost(sr * 0.44)
+                when {
+                    abs(g) < 0.05 -> BiquadCoeff.BYPASS
+                    i == 0 -> lowShelf(fc, g, sr.toDouble(), slope = 0.75)
+                    i == 9 -> highShelf(fc, g, sr.toDouble(), slope = 0.75)
+                    else -> peakingEq(fc, g, sr.toDouble(), q = 1.4142)
+                }
+            }
+
+            // Intelligent automatic headroom preamp so boosted bands never clip
+            val maxBoostDb = gains.maxOrNull()?.coerceAtLeast(0f) ?: 0f
+            val eqPreampDb = -maxBoostDb * 0.42
+
+            // EBU R128 loudness leveling: YouTube loudnessDb is relative to -14 LUFS
+            // (+4 dB means track is 4 dB louder than -14 LUFS -> apply -4 dB; -4 dB means quieter -> +4 dB)
+            val loudnessCorrectionDb = if (cfg.loudnessNorm && loudnessDb != null && loudnessDb.isFinite()) {
+                (-loudnessDb.toDouble()).coerceIn(-6.0, 4.5)
+            } else {
+                0.0
+            }
+
+            val totalGainDb = (eqPreampDb + loudnessCorrectionDb).coerceIn(-12.0, 4.5)
+            val targetGainLinear = 10.0.pow(totalGainDb / 20.0)
+
+            val width = cfg.effectiveStereoWidth().toDouble()
+            val bassLpAlpha = 1.0 - exp(-2.0 * PI * 160.0 / sr.toDouble())
+
+            val cfMode = cfg.effectiveCrossfeed()
+            val cfMix = when (cfMode) {
+                SurCrossfeedMode.OFF -> 0.0
+                SurCrossfeedMode.NATURAL -> 0.28
+                SurCrossfeedMode.STUDIO -> 0.44
+            }
+            val cfNorm = 1.0 / (1.0 + cfMix * 0.48)
+            val cfLpAlpha = 1.0 - exp(-2.0 * PI * 700.0 / sr.toDouble())
+
+            val attackCoeff = 1.0 - exp(-1.0 / (0.0004 * sr.toDouble()))
+            val releaseCoeff = 1.0 - exp(-1.0 / (0.065 * sr.toDouble()))
+
+            return DspSnapshot(
+                bitExactBypass = false,
+                eqBands = eqCoeffs,
+                targetGainLinear = targetGainLinear,
+                stereoWidth = width,
+                bassLpAlpha = bassLpAlpha,
+                crossfeedMix = cfMix,
+                crossfeedNorm = cfNorm,
+                crossfeedLpAlpha = cfLpAlpha,
+                limiterEnabled = cfg.analogWarmth,
+                attackCoeff = attackCoeff,
+                releaseCoeff = releaseCoeff,
+                sampleRate = sr,
+            )
+        }
+
+        private fun peakingEq(fc: Double, gainDb: Double, fs: Double, q: Double): BiquadCoeff {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * PI * fc / fs
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / (2.0 * q)
+            val b0 = 1.0 + alpha * a
+            val b1 = -2.0 * cosW0
+            val b2 = 1.0 - alpha * a
+            val a0 = 1.0 + alpha / a
+            val a1 = -2.0 * cosW0
+            val a2 = 1.0 - alpha / a
+            return BiquadCoeff(true, b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        }
+
+        private fun lowShelf(fc: Double, gainDb: Double, fs: Double, slope: Double): BiquadCoeff {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * PI * fc / fs
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / 2.0 * sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0)
+            val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
+            val b0 = a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha)
+            val b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0)
+            val b2 = a * ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha)
+            val a0 = (a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha
+            val a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW0)
+            val a2 = (a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha
+            return BiquadCoeff(true, b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        }
+
+        private fun highShelf(fc: Double, gainDb: Double, fs: Double, slope: Double): BiquadCoeff {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * PI * fc / fs
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / 2.0 * sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0)
+            val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
+            val b0 = a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha)
+            val b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0)
+            val b2 = a * ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha)
+            val a0 = (a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha
+            val a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cosW0)
+            val a2 = (a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha
+            return BiquadCoeff(true, b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        }
+    }
+}

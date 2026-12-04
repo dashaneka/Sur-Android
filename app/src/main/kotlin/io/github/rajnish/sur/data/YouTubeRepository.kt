@@ -29,6 +29,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -98,6 +99,7 @@ class YouTubeRepository {
             val thumbnailUrl: String?,
             @kotlinx.serialization.Transient val related: List<SurSearchResult> = emptyList(),
             val fetchedAtMs: Long,
+            val loudnessDb: Float? = null,
         )
 
         private const val PERSISTENT_STREAM_TTL_MS = 25 * 60_000L
@@ -201,6 +203,8 @@ class YouTubeRepository {
                 mimeType = best.mime,
                 fileExt = best.ext,
                 related = cached.related,
+                loudnessDb = cached.loudnessDb,
+                bitrateKbps = best.bitrateKbps,
             )
         }
 
@@ -603,6 +607,10 @@ class YouTubeRepository {
                     ?.maxByOrNull { it["width"]?.jsonPrimitive?.intOrNull ?: 0 }
                     ?.get("url")?.jsonPrimitive?.contentOrNull
 
+                val loudnessDb = root["playerConfig"]?.jsonObject
+                    ?.get("audioConfig")?.jsonObject
+                    ?.get("loudnessDb")?.jsonPrimitive?.floatOrNull
+
                 CachedExtraction(
                     streams = candidates,
                     title = title,
@@ -611,6 +619,7 @@ class YouTubeRepository {
                     thumbnailUrl = thumbUrl,
                     related = emptyList(),
                     fetchedAtMs = System.currentTimeMillis(),
+                    loudnessDb = loudnessDb,
                 )
             }
         } catch (_: Exception) {
@@ -779,6 +788,8 @@ class YouTubeRepository {
                 mimeType = best.mime,
                 fileExt = best.ext,
                 related = extraction.related,
+                loudnessDb = extraction.loudnessDb,
+                bitrateKbps = best.bitrateKbps,
             )
         }
 

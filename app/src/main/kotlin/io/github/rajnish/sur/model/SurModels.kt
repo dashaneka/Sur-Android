@@ -162,6 +162,8 @@ data class ResolvedAudio(
     val mimeType: String,
     val fileExt: String,
     val related: List<SurSearchResult> = emptyList(),
+    val loudnessDb: Float? = null,
+    val bitrateKbps: Int = 0,
 )
 
 data class LyricLine(

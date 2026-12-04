@@ -74,6 +74,10 @@ data class PlaybackSnapshot(
     val repeat: SurRepeatMode = SurRepeatMode.OFF,
     val radioEnabled: Boolean = true,
     val soundProfile: SurSoundProfile = SurSoundProfile.STUDIO,
+    val audioConfig: SurAudioConfig = SurAudioConfig(),
+    val signalInfo: SurLiveSignalInfo = SurLiveSignalInfo(),
+    val outputRoute: SurOutputRouteInfo = SurOutputRouteInfo(),
+    val currentBitrateKbps: Int = 0,
     val crossfadeSecs: Int = 0,
     val skipSilence: Boolean = false,
     val sleepTimer: SleepTimerState = SleepTimerState(),
@@ -146,6 +150,15 @@ object SurPlaybackHub {
     fun cycleRepeat(): SurRepeatMode = service?.cycleRepeat() ?: SurRepeatMode.OFF
     fun toggleRadio(): Boolean = service?.toggleRadio() ?: true
     fun cycleSoundProfile(): SurSoundProfile = service?.cycleSoundProfile() ?: SurSoundProfile.STUDIO
+    fun setSoundProfile(profile: SurSoundProfile) { service?.setSoundProfile(profile) }
+    fun setCustomEqBand(index: Int, gainDb: Float) { service?.setCustomEqBand(index, gainDb) }
+    fun applyHeadphonePreset(name: String, bandsDb: List<Float>) { service?.applyHeadphonePreset(name, bandsDb) }
+    fun resetCustomEq() { service?.resetCustomEq() }
+    fun setStereoWidth(width: Float) { service?.setStereoWidth(width) }
+    fun setCrossfeedMode(mode: SurCrossfeedMode) { service?.setCrossfeedMode(mode) }
+    fun toggleLoudnessNorm() { service?.toggleLoudnessNorm() }
+    fun toggleBitPerfectUsb() { service?.toggleBitPerfectUsb() }
+    fun toggleAnalogWarmth() { service?.toggleAnalogWarmth() }
     fun cycleCrossfade(): Int = service?.cycleCrossfade() ?: 0
     fun toggleSkipSilence(): Boolean = service?.toggleSkipSilence() ?: false
     fun setSleepTimerMinutes(minutes: Int) { service?.setSleepTimerMinutes(minutes) }
@@ -194,6 +207,9 @@ class SurPlaybackService : MediaSessionService() {
     private val resolvedCache = ConcurrentHashMap<String, ResolvedAudio>()
     private lateinit var libraryRepo: LibraryRepository
     private lateinit var audioEnhancer: SurAudioEnhancer
+    @OptIn(UnstableApi::class)
+    private var masteringDspProcessor: SurMasteringDspProcessor? = null
+    private var usbDacHelper: SurUsbDacHelper? = null
 
     private var exoPlayer: ExoPlayer? = null
     private var sessionPlayer: QueueForwardingPlayer? = null
@@ -422,9 +438,16 @@ class SurPlaybackService : MediaSessionService() {
         }
         crossfadeSecs = playbackPrefs.getInt("crossfade_secs", 0).coerceIn(0, 6)
         skipSilence = playbackPrefs.getBoolean("skip_silence", false)
+        usbDacHelper = SurUsbDacHelper(applicationContext) { route ->
+            SurPlaybackHub.updateState { it.copy(outputRoute = route) }
+        }.also { helper ->
+            helper.start(audioEnhancer.config.bitPerfectUsb)
+        }
         SurPlaybackHub.updateState {
             it.copy(
                 soundProfile = audioEnhancer.profile,
+                audioConfig = audioEnhancer.config,
+                outputRoute = usbDacHelper?.currentRoute ?: SurOutputRouteInfo(),
                 crossfadeSecs = crossfadeSecs,
                 skipSilence = skipSilence,
             )
@@ -473,6 +496,13 @@ class SurPlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
+        val masteringDsp = SurMasteringDspProcessor(
+            initialConfig = audioEnhancer.config,
+            onSignalInfoChanged = { info ->
+                SurPlaybackHub.updateState { it.copy(signalInfo = info) }
+            },
+        ).also { masteringDspProcessor = it }
+
         val audioLevelProcessor = SurAudioLevelProcessor { energy ->
             SurPlaybackHub.updateAudioEnergy(energy)
         }
@@ -483,9 +513,9 @@ class SurPlaybackService : MediaSessionService() {
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableFloatOutput(true)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .setAudioProcessors(arrayOf(audioLevelProcessor))
+                    .setAudioProcessors(arrayOf(masteringDsp, audioLevelProcessor))
                     .build()
             }
         }
@@ -746,12 +776,71 @@ class SurPlaybackService : MediaSessionService() {
         return radioEnabled
     }
 
+    @OptIn(UnstableApi::class)
+    private fun applyAudioConfig(updated: SurAudioConfig) {
+        masteringDspProcessor?.updateConfig(updated)
+        val route = usbDacHelper?.refresh(updated.bitPerfectUsb) ?: SurOutputRouteInfo()
+        SurPlaybackHub.updateState {
+            it.copy(
+                soundProfile = updated.profile,
+                audioConfig = updated,
+                outputRoute = route,
+            )
+        }
+    }
+
     fun cycleSoundProfile(): SurSoundProfile {
         val next = audioEnhancer.cycleProfile()
-        exoPlayer?.let { audioEnhancer.attachToSession(it.audioSessionId) }
-        SurPlaybackHub.updateState { it.copy(soundProfile = next) }
+        applyAudioConfig(audioEnhancer.config)
         SurPlaybackHub.emitEvent("Sound: ${next.label}")
         return next
+    }
+
+    fun setSoundProfile(profile: SurSoundProfile) {
+        val updated = audioEnhancer.setProfile(profile)
+        applyAudioConfig(updated)
+    }
+
+    fun setCustomEqBand(index: Int, gainDb: Float) {
+        val updated = audioEnhancer.setCustomBand(index, gainDb)
+        applyAudioConfig(updated)
+    }
+
+    fun applyHeadphonePreset(name: String, bandsDb: List<Float>) {
+        val updated = audioEnhancer.applyHeadphonePreset(name, bandsDb)
+        applyAudioConfig(updated)
+        SurPlaybackHub.emitEvent("AutoEQ applied: $name")
+    }
+
+    fun resetCustomEq() {
+        val updated = audioEnhancer.resetCustomEq()
+        applyAudioConfig(updated)
+        SurPlaybackHub.emitEvent("Custom EQ flattened")
+    }
+
+    fun setStereoWidth(width: Float) {
+        val updated = audioEnhancer.updateConfig { it.copy(stereoWidth = width) }
+        applyAudioConfig(updated)
+    }
+
+    fun setCrossfeedMode(mode: SurCrossfeedMode) {
+        val updated = audioEnhancer.updateConfig { it.copy(crossfeed = mode) }
+        applyAudioConfig(updated)
+    }
+
+    fun toggleLoudnessNorm() {
+        val updated = audioEnhancer.updateConfig { it.copy(loudnessNorm = !it.loudnessNorm) }
+        applyAudioConfig(updated)
+    }
+
+    fun toggleBitPerfectUsb() {
+        val updated = audioEnhancer.updateConfig { it.copy(bitPerfectUsb = !it.bitPerfectUsb) }
+        applyAudioConfig(updated)
+    }
+
+    fun toggleAnalogWarmth() {
+        val updated = audioEnhancer.updateConfig { it.copy(analogWarmth = !it.analogWarmth) }
+        applyAudioConfig(updated)
     }
 
     fun cycleCrossfade(): Int {
@@ -910,6 +999,7 @@ class SurPlaybackService : MediaSessionService() {
 
     /* ── Playback + Offline-First (#9) + Gapless Pre-buffer (#4) ────────── */
 
+    @OptIn(UnstableApi::class)
     private fun playCurrent() {
         val rawTrack = queue.current() ?: return
         resolveJob?.cancel()
@@ -940,6 +1030,7 @@ class SurPlaybackService : MediaSessionService() {
         }
 
         if (!track.isOnline) {
+            masteringDspProcessor?.setTrackLoudnessDb(null)
             SurPlaybackHub.updateState {
                 it.copy(
                     currentTrack = track,
@@ -947,6 +1038,7 @@ class SurPlaybackService : MediaSessionService() {
                     positionMs = 0L,
                     bufferedPositionMs = 0L,
                     durationMs = track.durationMs,
+                    currentBitrateKbps = 0,
                 )
             }
             SurWidgetProvider.requestUpdate(applicationContext)
@@ -962,6 +1054,7 @@ class SurPlaybackService : MediaSessionService() {
             resolvedCache[pageUrl] = cached
             if (cached.related.isNotEmpty()) lastRelated = cached.related
             val updated = applyResolved(track, cached)
+            masteringDspProcessor?.setTrackLoudnessDb(cached.loudnessDb)
             queue.replaceCurrent(updated)
             syncQueueState()
             SurPlaybackHub.updateState {
@@ -971,6 +1064,7 @@ class SurPlaybackService : MediaSessionService() {
                     positionMs = 0L,
                     bufferedPositionMs = 0L,
                     durationMs = updated.durationMs,
+                    currentBitrateKbps = cached.bitrateKbps,
                 )
             }
             startSingleMediaItem(updated)
@@ -990,6 +1084,7 @@ class SurPlaybackService : MediaSessionService() {
                 positionMs = 0L,
                 bufferedPositionMs = 0L,
                 durationMs = track.durationMs,
+                currentBitrateKbps = 0,
             )
         }
         SurWidgetProvider.requestUpdate(applicationContext)
@@ -1000,10 +1095,15 @@ class SurPlaybackService : MediaSessionService() {
                 resolvedCache[pageUrl] = resolved
                 if (resolved.related.isNotEmpty()) lastRelated = resolved.related
                 val updated = applyResolved(track, resolved)
+                masteringDspProcessor?.setTrackLoudnessDb(resolved.loudnessDb)
                 queue.replaceCurrent(updated)
                 syncQueueState()
                 SurPlaybackHub.updateState {
-                    it.copy(currentTrack = updated, durationMs = updated.durationMs)
+                    it.copy(
+                        currentTrack = updated,
+                        durationMs = updated.durationMs,
+                        currentBitrateKbps = resolved.bitrateKbps,
+                    )
                 }
                 startSingleMediaItem(updated)
                 recordHistory(updated)
@@ -1307,6 +1407,8 @@ class SurPlaybackService : MediaSessionService() {
         mediaSession?.release()
         mediaSession = null
         if (::audioEnhancer.isInitialized) audioEnhancer.release()
+        usbDacHelper?.release()
+        usbDacHelper = null
         exoPlayer?.removeListener(playerListener)
         exoPlayer?.release()
         exoPlayer = null

@@ -38,6 +38,11 @@ import io.github.rajnish.sur.model.SurRepeatMode
 import io.github.rajnish.sur.model.SurSavedTrack
 import io.github.rajnish.sur.model.SurSearchResult
 import io.github.rajnish.sur.model.SurTrack
+import io.github.rajnish.sur.playback.SurAudioConfig
+import io.github.rajnish.sur.playback.SurAutoEqParser
+import io.github.rajnish.sur.playback.SurCrossfeedMode
+import io.github.rajnish.sur.playback.SurLiveSignalInfo
+import io.github.rajnish.sur.playback.SurOutputRouteInfo
 import io.github.rajnish.sur.playback.SurPlaybackHub
 import io.github.rajnish.sur.playback.SurPlaybackService
 import io.github.rajnish.sur.playback.SurSoundProfile
@@ -70,6 +75,10 @@ data class SurUiState(
     val repeat: SurRepeatMode = SurRepeatMode.OFF,
     val radioEnabled: Boolean = true,
     val soundProfile: SurSoundProfile = SurSoundProfile.STUDIO,
+    val audioConfig: SurAudioConfig = SurAudioConfig(),
+    val signalInfo: SurLiveSignalInfo = SurLiveSignalInfo(),
+    val outputRoute: SurOutputRouteInfo = SurOutputRouteInfo(),
+    val currentBitrateKbps: Int = 0,
     val crossfadeSecs: Int = 0,
     val skipSilence: Boolean = false,
     val sleepTimer: SleepTimerState = SleepTimerState(),
@@ -217,6 +226,10 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
                         repeat = snap.repeat,
                         radioEnabled = snap.radioEnabled,
                         soundProfile = snap.soundProfile,
+                        audioConfig = snap.audioConfig,
+                        signalInfo = snap.signalInfo,
+                        outputRoute = snap.outputRoute,
+                        currentBitrateKbps = snap.currentBitrateKbps,
                         crossfadeSecs = snap.crossfadeSecs,
                         skipSilence = snap.skipSilence,
                         sleepTimer = snap.sleepTimer,
@@ -590,7 +603,33 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     fun skipNext() { SurPlaybackHub.skipNext() }
     fun skipPrevious() { SurPlaybackHub.skipPrevious() }
     fun toggleRadio() { SurPlaybackHub.toggleRadio() }
-    fun cycleSoundProfile() { SurPlaybackHub.cycleSoundProfile() }
+    private fun ensureAudioService() {
+        if (SurPlaybackHub.service == null) connectPlaybackService()
+    }
+
+    fun cycleSoundProfile() { ensureAudioService(); SurPlaybackHub.cycleSoundProfile() }
+    fun setSoundProfile(profile: SurSoundProfile) { ensureAudioService(); SurPlaybackHub.setSoundProfile(profile) }
+    fun setCustomEqBand(index: Int, gainDb: Float) { ensureAudioService(); SurPlaybackHub.setCustomEqBand(index, gainDb) }
+    fun applyHeadphonePreset(name: String, bandsDb: List<Float>) {
+        ensureAudioService()
+        SurPlaybackHub.applyHeadphonePreset(name, bandsDb)
+    }
+    fun resetCustomEq() { ensureAudioService(); SurPlaybackHub.resetCustomEq() }
+    fun importAutoEqText(name: String, rawText: String): Boolean {
+        val parsed = SurAutoEqParser.parse(rawText) ?: run {
+            postMessage("Paste a valid AutoEQ / Wavelet / Peace EQ preset")
+            return false
+        }
+        val cleanName = name.trim().ifBlank { "Imported AutoEQ" }
+        ensureAudioService()
+        SurPlaybackHub.applyHeadphonePreset(cleanName, parsed)
+        return true
+    }
+    fun setStereoWidth(width: Float) { ensureAudioService(); SurPlaybackHub.setStereoWidth(width) }
+    fun setCrossfeedMode(mode: SurCrossfeedMode) { ensureAudioService(); SurPlaybackHub.setCrossfeedMode(mode) }
+    fun toggleLoudnessNorm() { ensureAudioService(); SurPlaybackHub.toggleLoudnessNorm() }
+    fun toggleBitPerfectUsb() { ensureAudioService(); SurPlaybackHub.toggleBitPerfectUsb() }
+    fun toggleAnalogWarmth() { ensureAudioService(); SurPlaybackHub.toggleAnalogWarmth() }
     fun cycleCrossfade() { SurPlaybackHub.cycleCrossfade() }
     fun toggleSkipSilence() { SurPlaybackHub.toggleSkipSilence() }
     fun setSleepTimerMinutes(minutes: Int) { SurPlaybackHub.setSleepTimerMinutes(minutes) }

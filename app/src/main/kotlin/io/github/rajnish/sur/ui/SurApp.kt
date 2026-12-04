@@ -236,6 +236,7 @@ fun SurApp(
     var showQueueSheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showAudioStudioSheet by remember { mutableStateOf(false) }
     var playlistPickerTrack by remember { mutableStateOf<SurTrack?>(null) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var pendingTrackForNewPlaylist by remember { mutableStateOf<SurTrack?>(null) }
@@ -255,7 +256,7 @@ fun SurApp(
         }
     }
 
-    val anyModalOpen = showQueueSheet || showSleepSheet || showSettingsSheet ||
+    val anyModalOpen = showQueueSheet || showSleepSheet || showSettingsSheet || showAudioStudioSheet ||
         playlistPickerTrack != null || state.importedPlaylist != null
 
     // Back navigation priority: Modals -> Lyrics -> Now Playing -> Library tab -> Exit
@@ -271,6 +272,7 @@ fun SurApp(
     BackHandler(enabled = showQueueSheet) { showQueueSheet = false }
     BackHandler(enabled = showSleepSheet) { showSleepSheet = false }
     BackHandler(enabled = showSettingsSheet) { showSettingsSheet = false }
+    BackHandler(enabled = showAudioStudioSheet) { showAudioStudioSheet = false }
     BackHandler(enabled = playlistPickerTrack != null) { playlistPickerTrack = null }
     BackHandler(enabled = state.importedPlaylist != null) { viewModel.dismissImportedPlaylist() }
 
@@ -497,7 +499,7 @@ fun SurApp(
                     onCycleRepeat = viewModel::cycleRepeat,
                     onOpenQueue = { showQueueSheet = true },
                     onOpenSleepTimer = { showSleepSheet = true },
-                    onCycleSoundProfile = viewModel::cycleSoundProfile,
+                    onCycleSoundProfile = { showAudioStudioSheet = true },
                     onToggleFavorite = { viewModel.toggleFavorite(track) },
                     onSaveOffline = {
                         track.pageUrl?.let { url -> viewModel.downloadOnline(url, track.title) }
@@ -584,12 +586,44 @@ fun SurApp(
                     accent = accent,
                     onCheckUpdate = viewModel::checkForAppUpdate,
                     onDownloadUpdate = viewModel::downloadAndInstallUpdate,
-                    onCycleSoundProfile = viewModel::cycleSoundProfile,
+                    onCycleSoundProfile = {
+                        showSettingsSheet = false
+                        showAudioStudioSheet = true
+                    },
                     onCycleCrossfade = viewModel::cycleCrossfade,
                     onToggleSkipSilence = viewModel::toggleSkipSilence,
                     onToggleRadio = viewModel::toggleRadio,
                     onToggleSyncServer = viewModel::toggleSyncServer,
                     onClearCache = viewModel::clearAppCache,
+                )
+            }
+        }
+
+        if (showAudioStudioSheet) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { showAudioStudioSheet = false },
+                sheetState = sheetState,
+                containerColor = Color(0xFF14141E),
+                contentColor = Color(0xFFF3F2F8),
+            ) {
+                AudioStudioSheetContent(
+                    config = state.audioConfig,
+                    signalInfo = state.signalInfo,
+                    outputRoute = state.outputRoute,
+                    codecBadge = state.currentTrack?.codecBadge.orEmpty(),
+                    bitrateKbps = state.currentBitrateKbps,
+                    accent = accent,
+                    onSelectProfile = viewModel::setSoundProfile,
+                    onSetBand = viewModel::setCustomEqBand,
+                    onApplyPreset = viewModel::applyHeadphonePreset,
+                    onImportAutoEq = viewModel::importAutoEqText,
+                    onResetEq = viewModel::resetCustomEq,
+                    onSetStereoWidth = viewModel::setStereoWidth,
+                    onSetCrossfeed = viewModel::setCrossfeedMode,
+                    onToggleLoudnessNorm = viewModel::toggleLoudnessNorm,
+                    onToggleBitPerfectUsb = viewModel::toggleBitPerfectUsb,
+                    onToggleAnalogWarmth = viewModel::toggleAnalogWarmth,
                 )
             }
         }
@@ -3072,10 +3106,16 @@ private fun NowPlayingScreen(
                     .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val audioLabel = if (state.soundProfile != SurSoundProfile.OFF) {
-                    "This phone · ${state.soundProfile.label}"
-                } else {
-                    "This phone · Original"
+                val audioLabel = buildString {
+                    append(state.outputRoute.deviceName)
+                    append(" · ")
+                    if (state.outputRoute.isBitPerfectActive) {
+                        append("USB Bit-Perfect")
+                    } else if (state.audioConfig.autoEqName != null && state.soundProfile == SurSoundProfile.CUSTOM) {
+                        append(state.audioConfig.autoEqName)
+                    } else {
+                        append(state.soundProfile.label)
+                    }
                 }
                 Text(
                     text = audioLabel,
@@ -4025,7 +4065,7 @@ private fun SettingsSheetContent(
                         .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Sound Profile", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    Text("Audio Studio · 64-bit DSP", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
                     Text(soundProfile.label, color = accent, fontWeight = FontWeight.SemiBold)
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
