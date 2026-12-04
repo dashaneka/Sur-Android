@@ -14,8 +14,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 class LibraryRepository(private val context: Context) {
+    companion object {
+        private val LOSSLESS_CODECS = setOf("FLAC", "WAV", "ALAC", "AIFF")
+        // normalizedTitle -> Pair(contentUri, codecBadge) for instant O(1) local lossless priority!
+        private val localLosslessIndex = ConcurrentHashMap<String, Pair<String, String>>()
+
+        private fun normalizeKey(value: String): String =
+            value.lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097f]+"), " ").trim()
+    }
+
+    fun findLocalLosslessMatch(title: String): Pair<String, String>? {
+        val key = normalizeKey(title)
+        if (key.length < 3) return null
+        val hit = localLosslessIndex[key] ?: return null
+        return if (isLocalUriAccessible(hit.first)) hit else {
+            localLosslessIndex.remove(key)
+            null
+        }
+    }
     private val json = Json { ignoreUnknownKeys = true }
     private val historyFile: File
         get() = File(context.filesDir, "sur_history.json")
@@ -166,6 +185,12 @@ class LibraryRepository(private val context: Context) {
                     val isSurDl = relPath.contains("Music/Sur", ignoreCase = true)
                     val linkedPageUrl = uriToPageUrl[contentUriStr]
 
+                    val badge = SurFormatters.codecFromName(displayName)
+                    if (badge in LOSSLESS_CODECS) {
+                        val k = normalizeKey(title)
+                        if (k.length >= 3) localLosslessIndex[k] = contentUriStr to badge
+                    }
+
                     result.add(
                         SurTrack(
                             id = "local:$id",
@@ -177,7 +202,7 @@ class LibraryRepository(private val context: Context) {
                             pageUrl = linkedPageUrl,
                             artworkUri = artUri,
                             durationMs = duration,
-                            codecBadge = SurFormatters.codecFromName(displayName),
+                            codecBadge = badge,
                             isDownloaded = isSurDl || linkedPageUrl != null,
                         ),
                     )

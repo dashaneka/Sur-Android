@@ -7,6 +7,8 @@ import io.github.rajnish.sur.playback.SurAudioConfig
 import io.github.rajnish.sur.playback.SurAutoEqParser
 import io.github.rajnish.sur.playback.SurCrossfeedMode
 import io.github.rajnish.sur.playback.SurMasteringDspProcessor
+import io.github.rajnish.sur.playback.SurParametricFilter
+import io.github.rajnish.sur.playback.SurReplayGainReader
 import io.github.rajnish.sur.playback.SurSoundProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -114,5 +116,54 @@ class SurMasteringDspTest {
         assertTrue("High shelf should boost 16 kHz", parsedPeace[9] > 1.8f)
 
         assertNull(SurAutoEqParser.parse("not an eq string"))
+    }
+
+    @Test
+    fun surgicalParametricNotchAttenuatesExactTargetFrequencyAndPlotsAccurately() {
+        val notchCfg = SurAudioConfig(
+            profile = SurSoundProfile.CUSTOM,
+            parametricFilters = listOf(SurParametricFilter("PK", freqHz = 4000f, gainDb = -9.0f, q = 4.0f)),
+            stereoWidth = 0f,
+            crossfeed = SurCrossfeedMode.OFF,
+            loudnessNorm = false,
+            analogWarmth = false,
+        )
+        val curve = SurMasteringDspProcessor.computeResponseCurveDb(notchCfg, sampleRate = 48000, points = 64)
+        assertEquals(64, curve.size)
+        // Minimum of curve should be right near -9 dB at the 4 kHz surgical notch
+        val minDb = curve.minOrNull() ?: 0f
+        assertTrue("Expected surgical notch <= -7.5 dB, was $minDb", minDb <= -7.5f)
+        // 20 Hz (index 0) should be untouched (~0 dB)
+        assertEquals(0f, curve[0], 0.35f)
+
+        // Verify detailed AutoEQ parser preserves exact Peace filters + Preamp
+        val peace = """
+            Preamp: -3.5 dB
+            Filter 1: ON PK Fc 6150 Hz Gain -4.2 dB Q 4.80
+            Filter 2: ON LSC Fc 85 Hz Gain 3.6 dB Q 0.71
+        """.trimIndent()
+        val detailed = SurAutoEqParser.parseDetailed(peace)
+        assertNotNull(detailed)
+        assertEquals(-3.5f, detailed!!.preampDb, 0.01f)
+        assertEquals(2, detailed.parametricFilters.size)
+        assertEquals(6150f, detailed.parametricFilters[0].freqHz, 0.1f)
+        assertEquals(4.80f, detailed.parametricFilters[0].q, 0.01f)
+    }
+
+    @Test
+    fun replayGainReaderParsesR128AndReplayGainTagsCorrectly() {
+        // R128_TRACK_GAIN=-2304 -> -2304/256 = -9.0 dB to -23 LUFS -> +0.0 dB to -14 LUFS -> loudnessDb = 0.0
+        val opusHeader = "OpusTags\u0000\u0000R128_TRACK_GAIN=-2304\u0000".toByteArray(Charsets.ISO_8859_1)
+        val r128 = SurReplayGainReader.parseLoudnessFromHeaderBytes(opusHeader)
+        assertNotNull(r128)
+        assertEquals(0.0f, r128!!, 0.05f)
+
+        // REPLAYGAIN_TRACK_GAIN=-8.50 dB (to -18 LUFS) -> -4.5 dB to -14 LUFS -> loudnessDb = +4.5 dB
+        val flacHeader = "VORBIS\u0000REPLAYGAIN_TRACK_GAIN=-8.50 dB\u0000".toByteArray(Charsets.ISO_8859_1)
+        val rg = SurReplayGainReader.parseLoudnessFromHeaderBytes(flacHeader)
+        assertNotNull(rg)
+        assertEquals(4.5f, rg!!, 0.05f)
+
+        assertNull(SurReplayGainReader.parseLoudnessFromHeaderBytes("plain audio header".toByteArray()))
     }
 }

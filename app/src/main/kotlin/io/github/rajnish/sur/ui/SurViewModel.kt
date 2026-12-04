@@ -43,6 +43,7 @@ import io.github.rajnish.sur.playback.SurAutoEqParser
 import io.github.rajnish.sur.playback.SurCrossfeedMode
 import io.github.rajnish.sur.playback.SurLiveSignalInfo
 import io.github.rajnish.sur.playback.SurOutputRouteInfo
+import io.github.rajnish.sur.playback.SurParametricFilter
 import io.github.rajnish.sur.playback.SurPlaybackHub
 import io.github.rajnish.sur.playback.SurPlaybackService
 import io.github.rajnish.sur.playback.SurSoundProfile
@@ -610,19 +611,24 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     fun cycleSoundProfile() { ensureAudioService(); SurPlaybackHub.cycleSoundProfile() }
     fun setSoundProfile(profile: SurSoundProfile) { ensureAudioService(); SurPlaybackHub.setSoundProfile(profile) }
     fun setCustomEqBand(index: Int, gainDb: Float) { ensureAudioService(); SurPlaybackHub.setCustomEqBand(index, gainDb) }
-    fun applyHeadphonePreset(name: String, bandsDb: List<Float>) {
+    fun applyHeadphonePreset(
+        name: String,
+        bandsDb: List<Float>,
+        parametricFilters: List<SurParametricFilter> = emptyList(),
+        preampDb: Float = 0f,
+    ) {
         ensureAudioService()
-        SurPlaybackHub.applyHeadphonePreset(name, bandsDb)
+        SurPlaybackHub.applyHeadphonePreset(name, bandsDb, parametricFilters, preampDb)
     }
     fun resetCustomEq() { ensureAudioService(); SurPlaybackHub.resetCustomEq() }
     fun importAutoEqText(name: String, rawText: String): Boolean {
-        val parsed = SurAutoEqParser.parse(rawText) ?: run {
+        val parsed = SurAutoEqParser.parseDetailed(rawText) ?: run {
             postMessage("Paste a valid AutoEQ / Wavelet / Peace EQ preset")
             return false
         }
         val cleanName = name.trim().ifBlank { "Imported AutoEQ" }
         ensureAudioService()
-        SurPlaybackHub.applyHeadphonePreset(cleanName, parsed)
+        SurPlaybackHub.applyHeadphonePreset(cleanName, parsed.bandsDb, parsed.parametricFilters, parsed.preampDb)
         return true
     }
     fun setStereoWidth(width: Float) { ensureAudioService(); SurPlaybackHub.setStereoWidth(width) }

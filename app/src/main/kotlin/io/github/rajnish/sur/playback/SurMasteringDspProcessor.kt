@@ -9,6 +9,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sin
@@ -27,10 +28,11 @@ data class SurLiveSignalInfo(
  * inside ExoPlayer's AudioSink pipeline with zero per-buffer heap allocations.
  *
  * Signal chain (stereo):
- *   1. Smooth click-free preamp + EBU R128 YouTube loudness normalization (-14 LUFS target)
- *   2. 10-band RBJ Audio EQ Cookbook biquads (31 Hz low-shelf, 8 constant-Q peaking, 16 kHz high-shelf)
- *      evaluated in Direct Form II Transposed 64-bit Double precision
- *   3. Bass-safe Mid-Side stereo field expansion (keeps <160 Hz bass strictly centered & punchy)
+ *   1. Smooth click-free preamp + EBU R128 loudness leveling (online YouTube loudnessDb OR local ReplayGain/R128)
+ *   2. Up to 16 simultaneous 64-bit Double Direct Form II Transposed RBJ biquads:
+ *      - Either exact surgical Parametric EQ filters (Fc / Q / Gain / PK / LSC / HSC from AutoEQ/Peace)
+ *      - Or 10-band studio graphic EQ (31 Hz low-shelf, 8 constant-Q peaking, 16 kHz high-shelf)
+ *   3. Bass-safe Mid-Side stereo field expansion (keeps <160 Hz sub-bass strictly centered & punchy)
  *   4. Meier/Bauer acoustic headphone crossfeed (700 Hz head-shadow low-pass)
  *   5. Stereo-linked true-peak soft-knee limiter (-0.3 dBFS ceiling, zero digital clipping)
  *
@@ -43,7 +45,7 @@ class SurMasteringDspProcessor(
     private val onSignalInfoChanged: (SurLiveSignalInfo) -> Unit = {},
 ) : BaseAudioProcessor() {
 
-    private class BiquadCoeff(
+    internal class BiquadCoeff(
         val active: Boolean,
         val b0: Double,
         val b1: Double,
@@ -51,6 +53,23 @@ class SurMasteringDspProcessor(
         val a1: Double,
         val a2: Double,
     ) {
+        /** Exact complex magnitude response |H(e^{j*w})| at frequency [freqHz] for UI transfer-function plotting. */
+        fun magnitudeAt(freqHz: Double, sampleRate: Double): Double {
+            if (!active) return 1.0
+            val w = 2.0 * PI * freqHz / sampleRate
+            val cosW = cos(w)
+            val cos2W = cos(2.0 * w)
+            val sinW = sin(w)
+            val sin2W = sin(2.0 * w)
+            val numRe = b0 + b1 * cosW + b2 * cos2W
+            val numIm = -(b1 * sinW + b2 * sin2W)
+            val denRe = 1.0 + a1 * cosW + a2 * cos2W
+            val denIm = -(a1 * sinW + a2 * sin2W)
+            val numSq = numRe * numRe + numIm * numIm
+            val denSq = (denRe * denRe + denIm * denIm).coerceAtLeast(1e-24)
+            return sqrt(numSq / denSq)
+        }
+
         companion object {
             val BYPASS = BiquadCoeff(false, 1.0, 0.0, 0.0, 0.0, 0.0)
         }
@@ -59,6 +78,7 @@ class SurMasteringDspProcessor(
     private class DspSnapshot(
         val bitExactBypass: Boolean,
         val eqBands: Array<BiquadCoeff>,
+        val filterCount: Int,
         val targetGainLinear: Double,
         val stereoWidth: Double,
         val bassLpAlpha: Double,
@@ -85,11 +105,11 @@ class SurMasteringDspProcessor(
 
     private var activeSnapshot: DspSnapshot = buildSnapshot(initialConfig, null, false, 48000)
 
-    // Filter state (10 bands x 2 channels, Direct Form II Transposed, 64-bit Double)
-    private val z1L = DoubleArray(10)
-    private val z2L = DoubleArray(10)
-    private val z1R = DoubleArray(10)
-    private val z2R = DoubleArray(10)
+    // Filter state (up to 16 simultaneous surgical biquads x 2 channels, Direct Form II Transposed, 64-bit Double)
+    private val z1L = DoubleArray(MAX_BIQUADS)
+    private val z2L = DoubleArray(MAX_BIQUADS)
+    private val z1R = DoubleArray(MAX_BIQUADS)
+    private val z2R = DoubleArray(MAX_BIQUADS)
 
     // Bass crossover (<160 Hz) & headphone crossfeed (700 Hz) states
     private var bassLpL = 0.0
@@ -106,6 +126,10 @@ class SurMasteringDspProcessor(
         rebuildSnapshot()
     }
 
+    /**
+     * Sets per-track loudness offset relative to -14 LUFS (e.g., YouTube `loudnessDb` or
+     * converted ReplayGain tag: `-replayGainDb` so positive means track is louder than target).
+     */
     fun setTrackLoudnessDb(loudnessDb: Float?) {
         trackLoudnessDb = loudnessDb
         rebuildSnapshot()
@@ -156,6 +180,12 @@ class SurMasteringDspProcessor(
         if (remaining <= 0) return
 
         pendingSnapshot?.let { next ->
+            if (next.filterCount != activeSnapshot.filterCount) {
+                z1L.fill(0.0)
+                z2L.fill(0.0)
+                z1R.fill(0.0)
+                z2R.fill(0.0)
+            }
             activeSnapshot = next
             pendingSnapshot = null
         }
@@ -172,6 +202,7 @@ class SurMasteringDspProcessor(
 
         val isFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
         val bands = snap.eqBands
+        val filterCount = snap.filterCount
         val targetGain = snap.targetGainLinear
         val width = snap.stereoWidth
         val bassAlpha = snap.bassLpAlpha
@@ -208,8 +239,8 @@ class SurMasteringDspProcessor(
             l *= gain
             r *= gain
 
-            // 2. 10-band 64-bit Double Direct Form II Transposed Biquad EQ
-            for (b in 0 until 10) {
+            // 2. 64-bit Double Direct Form II Transposed Biquad cascade (surgical PEQ or 10-band studio EQ)
+            for (b in 0 until filterCount) {
                 val c = bands[b]
                 if (!c.active) continue
 
@@ -267,7 +298,6 @@ class SurMasteringDspProcessor(
                     l *= limGain
                     r *= limGain
                 }
-                // Exact odd-symmetric analog soft-clip safety ceiling (-0.3 dBFS = 0.966)
                 l = softCeiling(l)
                 r = softCeiling(r)
             } else {
@@ -284,7 +314,6 @@ class SurMasteringDspProcessor(
             }
         }
 
-        // Preserve any trailing odd bytes (should never happen for valid PCM)
         while (inputBuffer.hasRemaining()) {
             out.put(inputBuffer.get())
         }
@@ -307,6 +336,7 @@ class SurMasteringDspProcessor(
         return if (x >= 0.0) shaped else -shaped
     }
 
+    @Deprecated("Overrides BaseAudioProcessor.onFlush")
     override fun onFlush() {
         resetStates()
     }
@@ -329,6 +359,66 @@ class SurMasteringDspProcessor(
     }
 
     companion object {
+        const val MAX_BIQUADS = 16
+
+        /**
+         * Computes the exact mathematical frequency-response curve in dB across [points]
+         * log-spaced frequencies from 20 Hz to 20 kHz for the active [config] (reflecting
+         * exact surgical parametric notches OR 10-band studio curves!).
+         */
+        fun computeResponseCurveDb(config: SurAudioConfig, sampleRate: Int = 48000, points: Int = 64): FloatArray {
+            val out = FloatArray(points)
+            if (config.profile == SurSoundProfile.OFF) return out
+            val sr = sampleRate.coerceIn(22050, 384000).toDouble()
+            val coeffs = buildFilterArray(config, sr)
+            val minF = 20.0
+            val maxF = 20000.0
+            val ratio = maxF / minF
+            for (i in 0 until points) {
+                val frac = i.toDouble() / (points - 1).coerceAtLeast(1)
+                val freq = minF * ratio.pow(frac)
+                var mag = 1.0
+                for (c in coeffs) {
+                    if (c.active) mag *= c.magnitudeAt(freq, sr)
+                }
+                val db = (20.0 * log10(mag.coerceAtLeast(1e-6))).coerceIn(-12.0, 12.0)
+                out[i] = db.toFloat()
+            }
+            return out
+        }
+
+        private fun buildFilterArray(cfg: SurAudioConfig, sr: Double): Array<BiquadCoeff> {
+            if (cfg.hasActiveParametricFilters) {
+                val list = cfg.parametricFilters.take(MAX_BIQUADS)
+                return Array(list.size) { i ->
+                    val f = list[i]
+                    val g = f.gainDb.toDouble()
+                    val fc = f.freqHz.toDouble().coerceIn(16.0, sr * 0.44)
+                    val q = f.q.toDouble().coerceIn(0.2, 16.0)
+                    when {
+                        abs(g) < 0.05 -> BiquadCoeff.BYPASS
+                        f.type.equals("LSC", ignoreCase = true) || f.type.equals("LS", ignoreCase = true) ->
+                            lowShelfQ(fc, g, sr, q)
+                        f.type.equals("HSC", ignoreCase = true) || f.type.equals("HS", ignoreCase = true) ->
+                            highShelfQ(fc, g, sr, q)
+                        else -> peakingEq(fc, g, sr, q)
+                    }
+                }
+            }
+            val gains = cfg.effectiveBandsDb()
+            val freqs = SurAutoEqParser.BAND_FREQS_HZ
+            return Array(10) { i ->
+                val g = gains[i].toDouble()
+                val fc = freqs[i].toDouble().coerceAtMost(sr * 0.44)
+                when {
+                    abs(g) < 0.05 -> BiquadCoeff.BYPASS
+                    i == 0 -> lowShelf(fc, g, sr, slope = 0.75)
+                    i == 9 -> highShelf(fc, g, sr, slope = 0.75)
+                    else -> peakingEq(fc, g, sr, q = 1.4142)
+                }
+            }
+        }
+
         private fun buildSnapshot(
             cfg: SurAudioConfig,
             loudnessDb: Float?,
@@ -340,7 +430,8 @@ class SurMasteringDspProcessor(
             if (bitExact) {
                 return DspSnapshot(
                     bitExactBypass = true,
-                    eqBands = Array(10) { BiquadCoeff.BYPASS },
+                    eqBands = Array(0) { BiquadCoeff.BYPASS },
+                    filterCount = 0,
                     targetGainLinear = 1.0,
                     stereoWidth = 0.0,
                     bassLpAlpha = 0.0,
@@ -354,27 +445,21 @@ class SurMasteringDspProcessor(
                 )
             }
 
-            val gains = cfg.effectiveBandsDb()
-            val freqs = SurAutoEqParser.BAND_FREQS_HZ
-            val eqCoeffs = Array(10) { i ->
-                val g = gains[i].toDouble()
-                val fc = freqs[i].toDouble().coerceAtMost(sr * 0.44)
-                when {
-                    abs(g) < 0.05 -> BiquadCoeff.BYPASS
-                    i == 0 -> lowShelf(fc, g, sr.toDouble(), slope = 0.75)
-                    i == 9 -> highShelf(fc, g, sr.toDouble(), slope = 0.75)
-                    else -> peakingEq(fc, g, sr.toDouble(), q = 1.4142)
+            val eqCoeffs = buildFilterArray(cfg, sr.toDouble())
+
+            val eqPreampDb = if (cfg.hasActiveParametricFilters && cfg.parametricPreampDb != 0f) {
+                cfg.parametricPreampDb.toDouble()
+            } else {
+                val maxBoostDb = if (cfg.hasActiveParametricFilters) {
+                    cfg.parametricFilters.maxOfOrNull { it.gainDb }?.coerceAtLeast(0f) ?: 0f
+                } else {
+                    cfg.effectiveBandsDb().maxOrNull()?.coerceAtLeast(0f) ?: 0f
                 }
+                -maxBoostDb * 0.42
             }
 
-            // Intelligent automatic headroom preamp so boosted bands never clip
-            val maxBoostDb = gains.maxOrNull()?.coerceAtLeast(0f) ?: 0f
-            val eqPreampDb = -maxBoostDb * 0.42
-
-            // EBU R128 loudness leveling: YouTube loudnessDb is relative to -14 LUFS
-            // (+4 dB means track is 4 dB louder than -14 LUFS -> apply -4 dB; -4 dB means quieter -> +4 dB)
             val loudnessCorrectionDb = if (cfg.loudnessNorm && loudnessDb != null && loudnessDb.isFinite()) {
-                (-loudnessDb.toDouble()).coerceIn(-6.0, 4.5)
+                (-loudnessDb.toDouble()).coerceIn(-6.5, 4.5)
             } else {
                 0.0
             }
@@ -400,6 +485,7 @@ class SurMasteringDspProcessor(
             return DspSnapshot(
                 bitExactBypass = false,
                 eqBands = eqCoeffs,
+                filterCount = eqCoeffs.size,
                 targetGainLinear = targetGainLinear,
                 stereoWidth = width,
                 bassLpAlpha = bassLpAlpha,
@@ -442,11 +528,41 @@ class SurMasteringDspProcessor(
             return BiquadCoeff(true, b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
         }
 
+        private fun lowShelfQ(fc: Double, gainDb: Double, fs: Double, q: Double): BiquadCoeff {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * PI * fc / fs
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / (2.0 * q)
+            val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
+            val b0 = a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha)
+            val b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0)
+            val b2 = a * ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha)
+            val a0 = (a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha
+            val a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW0)
+            val a2 = (a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha
+            return BiquadCoeff(true, b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        }
+
         private fun highShelf(fc: Double, gainDb: Double, fs: Double, slope: Double): BiquadCoeff {
             val a = 10.0.pow(gainDb / 40.0)
             val w0 = 2.0 * PI * fc / fs
             val cosW0 = cos(w0)
             val alpha = sin(w0) / 2.0 * sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0)
+            val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
+            val b0 = a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha)
+            val b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0)
+            val b2 = a * ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha)
+            val a0 = (a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha
+            val a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cosW0)
+            val a2 = (a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha
+            return BiquadCoeff(true, b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        }
+
+        private fun highShelfQ(fc: Double, gainDb: Double, fs: Double, q: Double): BiquadCoeff {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * PI * fc / fs
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / (2.0 * q)
             val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
             val b0 = a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha)
             val b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0)

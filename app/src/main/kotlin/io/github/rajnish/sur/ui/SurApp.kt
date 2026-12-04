@@ -168,6 +168,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -3581,18 +3582,47 @@ private fun SyncedLyricsPanel(
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     itemsIndexed(lyrics.synced, key = { i, l -> "${l.timeMs}:$i" }) { idx, line ->
+                        val view = LocalView.current
                         val isCurrent = idx == activeIdx
+                        val dist = abs(idx - activeIdx)
+                        val targetAlpha = when {
+                            isCurrent -> 1f
+                            dist == 1 -> 0.56f
+                            dist == 2 -> 0.36f
+                            else -> 0.22f
+                        }
+                        val lineAlpha by animateFloatAsState(
+                            targetValue = targetAlpha,
+                            animationSpec = tween(220),
+                            label = "lyric_alpha",
+                        )
+                        val lineScale by animateFloatAsState(
+                            targetValue = if (isCurrent) 1.03f else 0.98f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow,
+                            ),
+                            label = "lyric_scale",
+                        )
                         Text(
                             text = line.text,
-                            fontSize = if (isCurrent) 19.sp else 15.sp,
+                            fontSize = if (isCurrent) 20.sp else 15.5.sp,
                             fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isCurrent) Color.White else Color.White.copy(alpha = 0.42f),
-                            lineHeight = 25.sp,
+                            color = Color.White.copy(alpha = lineAlpha),
+                            lineHeight = if (isCurrent) 27.sp else 23.sp,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { onSeek(line.timeMs) }
-                                .padding(vertical = 2.dp),
+                                .graphicsLayer {
+                                    scaleX = lineScale
+                                    scaleY = lineScale
+                                    transformOrigin = TransformOrigin(0f, 0.5f)
+                                }
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    view.surTick()
+                                    onSeek(line.timeMs)
+                                }
+                                .padding(horizontal = 4.dp, vertical = 3.dp),
                         )
                     }
                 }

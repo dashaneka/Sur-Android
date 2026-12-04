@@ -15,6 +15,7 @@ import io.github.rajnish.sur.model.SurFormatters
 import io.github.rajnish.sur.model.SurPlaylistImport
 import io.github.rajnish.sur.model.SurSearchResult
 import io.github.rajnish.sur.playback.StreamThroughputTracker
+import io.github.rajnish.sur.playback.SurReplayGainReader
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -574,7 +575,8 @@ class YouTubeRepository {
                 if (status != "OK") return null
 
                 val formats = root["streamingData"]?.jsonObject?.get("adaptiveFormats") as? JsonArray ?: return null
-                val candidates = ArrayList<AudioCandidate>(6)
+                val cleanCandidates = ArrayList<AudioCandidate>(6)
+                val fallbackCandidates = ArrayList<AudioCandidate>(6)
                 for (elem in formats) {
                     val obj = elem as? JsonObject ?: continue
                     val mimeRaw = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: continue
@@ -593,8 +595,23 @@ class YouTubeRepository {
                         isM4a -> Triple("m4a", "audio/mp4", "M4A")
                         else -> Triple("m4a", mimeRaw.substringBefore(';'), "AUDIO")
                     }
-                    candidates.add(AudioCandidate(url, isOpus, isM4a, kbps, ext, mime, badge))
+                    // Reject YouTube's dynamic-range-compressed (DRC) and non-default dubbed audio variants
+                    // whenever clean original stereo masters exist!
+                    val isDrc = obj["isDrc"]?.jsonPrimitive?.contentOrNull.equals("true", ignoreCase = true) ||
+                        url.contains("drc=1", ignoreCase = true) ||
+                        (obj["xtags"]?.jsonPrimitive?.contentOrNull?.contains("drc=1", ignoreCase = true) == true)
+                    val audioTrack = obj["audioTrack"] as? JsonObject
+                    val isNonDefaultDub = audioTrack != null &&
+                        audioTrack["audioIsDefault"]?.jsonPrimitive?.contentOrNull.equals("false", ignoreCase = true)
+
+                    val candidate = AudioCandidate(url, isOpus, isM4a, kbps, ext, mime, badge)
+                    if (!isDrc && !isNonDefaultDub) {
+                        cleanCandidates.add(candidate)
+                    } else {
+                        fallbackCandidates.add(candidate)
+                    }
                 }
+                val candidates = if (cleanCandidates.isNotEmpty()) cleanCandidates else fallbackCandidates
                 if (candidates.isEmpty()) return null
 
                 val vd = root["videoDetails"]?.jsonObject
@@ -1064,6 +1081,8 @@ class YouTubeRepository {
             }
             Uri.fromFile(outFile)
         }
+        SurReplayGainReader.saveOfflineLoudness(context, pageUrl, resolved.loudnessDb)
+        SurReplayGainReader.saveOfflineLoudness(context, savedUri.toString(), resolved.loudnessDb)
         onProgress(1f)
         savedUri to displayName
     }

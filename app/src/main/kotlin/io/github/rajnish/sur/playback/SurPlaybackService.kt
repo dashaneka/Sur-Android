@@ -62,6 +62,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 data class PlaybackSnapshot(
     val currentTrack: SurTrack? = null,
@@ -152,7 +155,14 @@ object SurPlaybackHub {
     fun cycleSoundProfile(): SurSoundProfile = service?.cycleSoundProfile() ?: SurSoundProfile.STUDIO
     fun setSoundProfile(profile: SurSoundProfile) { service?.setSoundProfile(profile) }
     fun setCustomEqBand(index: Int, gainDb: Float) { service?.setCustomEqBand(index, gainDb) }
-    fun applyHeadphonePreset(name: String, bandsDb: List<Float>) { service?.applyHeadphonePreset(name, bandsDb) }
+    fun applyHeadphonePreset(
+        name: String,
+        bandsDb: List<Float>,
+        parametricFilters: List<SurParametricFilter> = emptyList(),
+        preampDb: Float = 0f,
+    ) {
+        service?.applyHeadphonePreset(name, bandsDb, parametricFilters, preampDb)
+    }
     fun resetCustomEq() { service?.resetCustomEq() }
     fun setStereoWidth(width: Float) { service?.setStereoWidth(width) }
     fun setCrossfeedMode(mode: SurCrossfeedMode) { service?.setCrossfeedMode(mode) }
@@ -212,6 +222,8 @@ class SurPlaybackService : MediaSessionService() {
     private var usbDacHelper: SurUsbDacHelper? = null
 
     private var exoPlayer: ExoPlayer? = null
+    private var crossfadeDeck: ExoPlayer? = null
+    private var sharedMediaDataSourceFactory: androidx.media3.datasource.DataSource.Factory? = null
     private var sessionPlayer: QueueForwardingPlayer? = null
     private var mediaSession: MediaSession? = null
     private var cacheDataSourceFactory: CacheDataSource.Factory? = null
@@ -222,6 +234,8 @@ class SurPlaybackService : MediaSessionService() {
     private var retryJob: Job? = null
     private var fullTrackCacheJob: Job? = null
     private var volumeFadeJob: Job? = null
+    private var dualCrossfadeJob: Job? = null
+    private var localLoudnessJob: Job? = null
     private var bufferingIndicatorJob: Job? = null
     private val prebufferJobs = ConcurrentHashMap<String, Job>()
     private val prebufferGate = Semaphore(3)
@@ -232,6 +246,7 @@ class SurPlaybackService : MediaSessionService() {
     private var isInitialTrackLoad: Boolean = false
     private var lastRelated: List<SurSearchResult> = emptyList()
     private var gaplessNextQueuedForPos: Int = -1
+    private var crossfadeTriggeredForPos: Int = -1
     private var suppressTransitionCallback: Boolean = false
     private var lastSeekElapsedMs: Long = 0L
     private var lastActiveStartElapsedMs: Long = 0L
@@ -470,6 +485,7 @@ class SurPlaybackService : MediaSessionService() {
         } else {
             baseDataSourceFactory
         }
+        sharedMediaDataSourceFactory = mediaDataSourceFactory
 
         // Instant 50ms start & 100ms seek resume with lean 8 MB RAM cap (full track lives on disk SimpleCache!)
         val loadControl = DefaultLoadControl.Builder()
@@ -653,6 +669,7 @@ class SurPlaybackService : MediaSessionService() {
         if (queue.current() == null) return
         volumeFadeJob?.cancel()
         if (p.isPlaying || p.playWhenReady) {
+            stopCrossfadeDeck()
             // Butter-smooth 140ms fade-out before pausing (zero harsh pop/click!)
             fadeVolumeTo(target = 0f, durationMs = 140L) {
                 p.pause()
@@ -806,10 +823,16 @@ class SurPlaybackService : MediaSessionService() {
         applyAudioConfig(updated)
     }
 
-    fun applyHeadphonePreset(name: String, bandsDb: List<Float>) {
-        val updated = audioEnhancer.applyHeadphonePreset(name, bandsDb)
+    fun applyHeadphonePreset(
+        name: String,
+        bandsDb: List<Float>,
+        parametricFilters: List<SurParametricFilter> = emptyList(),
+        preampDb: Float = 0f,
+    ) {
+        val updated = audioEnhancer.applyHeadphonePreset(name, bandsDb, parametricFilters, preampDb)
         applyAudioConfig(updated)
-        SurPlaybackHub.emitEvent("AutoEQ applied: $name")
+        val suffix = if (parametricFilters.isNotEmpty()) " (${parametricFilters.size}-band PEQ)" else ""
+        SurPlaybackHub.emitEvent("AutoEQ applied: $name$suffix")
     }
 
     fun resetCustomEq() {
@@ -927,16 +950,26 @@ class SurPlaybackService : MediaSessionService() {
             val pos = if (inSeekGrace) SurPlaybackHub.state.value.positionMs else p.currentPosition.coerceAtLeast(0L)
             val buf = p.bufferedPosition.coerceAtLeast(0L)
             val dur = p.duration.takeIf { it > 0L } ?: SurPlaybackHub.state.value.durationMs
-            // Smooth crossfade ramp near end of track when enabled & next track exists
-            if (crossfadeSecs > 0 && p.isPlaying && dur > 12_000L &&
-                volumeFadeJob?.isActive != true && !SurPlaybackHub.state.value.sleepTimer.active &&
+            // True Equal-Power Dual-Deck Overlapping Crossfade when enabled & next track is ready!
+            if (crossfadeSecs > 0 && p.isPlaying && dur > 14_000L &&
+                volumeFadeJob?.isActive != true && dualCrossfadeJob?.isActive != true &&
+                !SurPlaybackHub.state.value.sleepTimer.active &&
                 canAdvanceOrRadio()
             ) {
                 val fadeWindowMs = crossfadeSecs * 1000L
                 val remaining = (dur - pos).coerceAtLeast(0L)
-                if (remaining in 1L..fadeWindowMs) {
-                    p.volume = (remaining.toFloat() / fadeWindowMs.toFloat()).coerceIn(0.08f, 1f)
-                } else if (pos > fadeWindowMs && p.volume < 0.99f) {
+                if (remaining in 350L..fadeWindowMs) {
+                    val curTrack = queue.current()
+                    val nextReady = peekReadyNextTrackForCrossfade()
+                    if (curTrack != null && nextReady != null && crossfadeTriggeredForPos != queue.position) {
+                        crossfadeTriggeredForPos = queue.position
+                        startEqualPowerCrossfade(curTrack, pos, fadeWindowMs)
+                    } else if (dualCrossfadeJob?.isActive != true) {
+                        // Fallback smooth equal-power ramp if next track is still resolving
+                        val frac = (remaining.toFloat() / fadeWindowMs.toFloat()).coerceIn(0f, 1f)
+                        p.volume = sin(frac * PI * 0.5).toFloat().coerceIn(0.08f, 1f)
+                    }
+                } else if (pos > fadeWindowMs && p.volume < 0.99f && dualCrossfadeJob?.isActive != true) {
                     p.volume = 1f
                 }
             }
@@ -999,18 +1032,115 @@ class SurPlaybackService : MediaSessionService() {
 
     /* ── Playback + Offline-First (#9) + Gapless Pre-buffer (#4) ────────── */
 
+    private fun peekReadyNextTrackForCrossfade(): SurTrack? {
+        val nextPos = queue.peekNext(manual = false)
+        if (nextPos < 0) return null
+        val next = queue.orderedTracks().getOrNull(nextPos) ?: return null
+        val promoted = maybePromoteToOffline(next)
+        if (!promoted.isOnline && promoted.uri.isNotBlank()) return promoted
+        val url = promoted.pageUrl ?: return null
+        val slowNet = YouTubeRepository.isSlowConnection(applicationContext)
+        val cached = resolvedCache[url]
+            ?: YouTubeRepository.peekCachedResolved(url, preferM4a = false, lowBandwidth = slowNet)
+            ?: return null
+        return applyResolved(promoted, cached)
+    }
+
     @OptIn(UnstableApi::class)
-    private fun playCurrent() {
+    private fun getOrCreateCrossfadeDeck(): ExoPlayer? {
+        crossfadeDeck?.let { return it }
+        val factory = sharedMediaDataSourceFactory ?: return null
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build()
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(true)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+            }
+        }
+        return ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(factory, DefaultExtractorsFactory()))
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ false)
+            .build()
+            .also { crossfadeDeck = it }
+    }
+
+    private fun stopCrossfadeDeck() {
+        dualCrossfadeJob?.cancel()
+        dualCrossfadeJob = null
+        crossfadeDeck?.let { deck ->
+            runCatching {
+                deck.stop()
+                deck.clearMediaItems()
+                deck.volume = 1f
+            }
+        }
+    }
+
+    private fun startEqualPowerCrossfade(outgoing: SurTrack, outgoingPosMs: Long, fadeWindowMs: Long) {
+        val deck = getOrCreateCrossfadeDeck() ?: return
+        val main = exoPlayer ?: return
+        stopCrossfadeDeck()
+
+        // 1. Hand outgoing track seamlessly to secondary deck at its exact current timestamp
+        if (outgoing.uri.isNotBlank()) {
+            deck.setMediaItem(buildMediaItem(outgoing), outgoingPosMs)
+            deck.volume = main.volume.coerceIn(0.1f, 1f)
+            deck.prepare()
+            deck.playWhenReady = true
+        }
+
+        // 2. Immediately start incoming track on primary deck at near-zero volume
+        if (queue.advance(manual = false) == null) {
+            stopCrossfadeDeck()
+            return
+        }
+        syncQueueState()
+        main.volume = 0.01f
+        playCurrent(preserveCrossfade = true)
+
+        // 3. Equal-power cos/sin DJ mix: volOut^2 + volIn^2 = 1.000 (zero mid-fade dip!)
+        dualCrossfadeJob = serviceScope.launch {
+            val steps = (fadeWindowMs / 30L).coerceIn(12L, 200L).toInt()
+            val stepDelay = fadeWindowMs / steps
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps.toFloat()
+                val angle = t * (PI * 0.5)
+                deck.volume = cos(angle).toFloat().coerceIn(0f, 1f)
+                main.volume = sin(angle).toFloat().coerceIn(0.01f, 1f)
+                delay(stepDelay)
+            }
+            main.volume = 1f
+            stopCrossfadeDeck()
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun playCurrent(preserveCrossfade: Boolean = false) {
         val rawTrack = queue.current() ?: return
         resolveJob?.cancel()
         prefetchJob?.cancel()
         retryJob?.cancel()
         bufferingIndicatorJob?.cancel()
         volumeFadeJob?.cancel()
+        localLoudnessJob?.cancel()
+        if (!preserveCrossfade) {
+            stopCrossfadeDeck()
+            exoPlayer?.volume = 1f
+        }
         isInitialTrackLoad = true
         lastActiveStartElapsedMs = SystemClock.elapsedRealtime()
         currentTrackRetryCount = 0
         gaplessNextQueuedForPos = -1
+        crossfadeTriggeredForPos = -1
 
         // Offline-first (#9): if an online track was already saved to Music/Sur, play locally!
         val track = maybePromoteToOffline(rawTrack)
@@ -1031,6 +1161,16 @@ class SurPlaybackService : MediaSessionService() {
 
         if (!track.isOnline) {
             masteringDspProcessor?.setTrackLoudnessDb(null)
+            localLoudnessJob = serviceScope.launch(Dispatchers.IO) {
+                val localLoudness = SurReplayGainReader.resolveLoudnessDb(
+                    applicationContext,
+                    track.uri,
+                    track.pageUrl,
+                )
+                if (queue.current()?.id == track.id) {
+                    masteringDspProcessor?.setTrackLoudnessDb(localLoudness)
+                }
+            }
             SurPlaybackHub.updateState {
                 it.copy(
                     currentTrack = track,
@@ -1241,6 +1381,16 @@ class SurPlaybackService : MediaSessionService() {
 
     private fun maybePromoteToOffline(track: SurTrack): SurTrack {
         if (!track.isOnline) return track
+        // 1. Local Lossless Priority: if you already own a FLAC/WAV/ALAC copy on your phone, play it bit-perfect!
+        libraryRepo.findLocalLosslessMatch(track.title)?.let { (losslessUri, losslessBadge) ->
+            return track.copy(
+                uri = losslessUri,
+                isOnline = false,
+                isDownloaded = true,
+                codecBadge = "$losslessBadge · LOSSLESS",
+            )
+        }
+        // 2. Offline-first Music/Sur downloads
         val url = track.pageUrl ?: return track
         val localUri = libraryRepo.resolveOfflineUri(url) ?: return track
         return track.copy(
@@ -1401,6 +1551,8 @@ class SurPlaybackService : MediaSessionService() {
         prebufferJobs.values.forEach { it.cancel() }
         prebufferJobs.clear()
         volumeFadeJob?.cancel()
+        dualCrossfadeJob?.cancel()
+        localLoudnessJob?.cancel()
         bufferingIndicatorJob?.cancel()
         sleepTimerJob?.cancel()
         serviceScope.cancel()
@@ -1409,6 +1561,8 @@ class SurPlaybackService : MediaSessionService() {
         if (::audioEnhancer.isInitialized) audioEnhancer.release()
         usbDacHelper?.release()
         usbDacHelper = null
+        crossfadeDeck?.release()
+        crossfadeDeck = null
         exoPlayer?.removeListener(playerListener)
         exoPlayer?.release()
         exoPlayer = null

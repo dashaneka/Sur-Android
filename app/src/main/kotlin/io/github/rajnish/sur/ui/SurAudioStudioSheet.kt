@@ -72,16 +72,19 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.util.UnstableApi
 import io.github.rajnish.sur.playback.SurAudioConfig
 import io.github.rajnish.sur.playback.SurAutoEqParser
 import io.github.rajnish.sur.playback.SurCrossfeedMode
 import io.github.rajnish.sur.playback.SurLiveSignalInfo
+import io.github.rajnish.sur.playback.SurMasteringDspProcessor
 import io.github.rajnish.sur.playback.SurOutputRouteInfo
+import io.github.rajnish.sur.playback.SurParametricFilter
 import io.github.rajnish.sur.playback.SurSoundProfile
 import java.util.Locale
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, UnstableApi::class)
 @Composable
 fun AudioStudioSheetContent(
     config: SurAudioConfig,
@@ -92,7 +95,7 @@ fun AudioStudioSheetContent(
     accent: Color,
     onSelectProfile: (SurSoundProfile) -> Unit,
     onSetBand: (Int, Float) -> Unit,
-    onApplyPreset: (String, List<Float>) -> Unit,
+    onApplyPreset: (String, List<Float>, List<SurParametricFilter>, Float) -> Unit,
     onImportAutoEq: (String, String) -> Boolean,
     onResetEq: () -> Unit,
     onSetStereoWidth: (Float) -> Unit,
@@ -302,13 +305,18 @@ fun AudioStudioSheetContent(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "10-BAND STUDIO EQ",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = accent,
-                        letterSpacing = 1.sp,
-                        modifier = Modifier.weight(1f),
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (config.hasActiveParametricFilters) {
+                                "SURGICAL PEQ · ${config.parametricFilters.size} FILTERS"
+                            } else {
+                                "10-BAND STUDIO EQ"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            letterSpacing = 1.sp,
+                        )
+                    }
                     TextButton(
                         onClick = { showImportDialog = true },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -330,13 +338,20 @@ fun AudioStudioSheetContent(
                     }
                 }
 
-                // Live Frequency Response Spline Preview
+                // Exact 64-point mathematical complex transfer function (20 Hz - 20 kHz)
+                val responseCurve = remember(config, signalInfo.sampleRateHz) {
+                    SurMasteringDspProcessor.computeResponseCurveDb(
+                        config = config,
+                        sampleRate = signalInfo.sampleRateHz,
+                        points = 64,
+                    )
+                }
                 EqCurveGraph(
-                    bandsDb = effectiveBands,
+                    curveDb = responseCurve,
                     accent = if (isPureBypass) Color.White.copy(alpha = 0.35f) else accent,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(64.dp),
+                        .height(70.dp),
                 )
 
                 // 10 Draggable Vertical Studio Faders
@@ -379,7 +394,12 @@ fun AudioStudioSheetContent(
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable {
                                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    onApplyPreset(preset.name, preset.bandsDb)
+                                    onApplyPreset(
+                                        preset.name,
+                                        preset.bandsDb,
+                                        preset.parametricFilters,
+                                        preset.preampDb,
+                                    )
                                 },
                         ) {
                             Row(
@@ -617,7 +637,7 @@ fun AudioStudioSheetContent(
 
 @Composable
 private fun EqCurveGraph(
-    bandsDb: FloatArray,
+    curveDb: FloatArray,
     accent: Color,
     modifier: Modifier = Modifier,
 ) {
@@ -628,34 +648,44 @@ private fun EqCurveGraph(
     ) {
         val w = size.width
         val h = size.height
-        val padX = 14f
-        val padY = 10f
+        val padX = 12f
+        val padY = 8f
         val midY = h / 2f
+        val spanY = h / 2f - padY
 
-        // 0 dB center reference line
+        // +6 dB, 0 dB, -6 dB studio reference grid lines
         drawLine(
-            color = Color.White.copy(alpha = 0.12f),
+            color = Color.White.copy(alpha = 0.05f),
+            start = Offset(padX, midY - spanY * 0.5f),
+            end = Offset(w - padX, midY - spanY * 0.5f),
+            strokeWidth = 1f,
+        )
+        drawLine(
+            color = Color.White.copy(alpha = 0.14f),
             start = Offset(padX, midY),
             end = Offset(w - padX, midY),
             strokeWidth = 1.2f,
         )
+        drawLine(
+            color = Color.White.copy(alpha = 0.05f),
+            start = Offset(padX, midY + spanY * 0.5f),
+            end = Offset(w - padX, midY + spanY * 0.5f),
+            strokeWidth = 1f,
+        )
 
-        val n = bandsDb.size.coerceAtLeast(2)
+        val n = curveDb.size.coerceAtLeast(2)
         val stepX = (w - padX * 2f) / (n - 1)
         val pts = Array(n) { i ->
-            val norm = (bandsDb[i].coerceIn(-12f, 12f) / 12f)
+            val norm = (curveDb[i].coerceIn(-12f, 12f) / 12f)
             val x = padX + i * stepX
-            val y = midY - norm * (h / 2f - padY)
+            val y = midY - norm * spanY
             Offset(x, y)
         }
 
         val strokePath = Path().apply {
             moveTo(pts[0].x, pts[0].y)
-            for (i in 0 until n - 1) {
-                val p0 = pts[i]
-                val p1 = pts[i + 1]
-                val cx = (p0.x + p1.x) * 0.5f
-                cubicTo(cx, p0.y, cx, p1.y, p1.x, p1.y)
+            for (i in 1 until n) {
+                lineTo(pts[i].x, pts[i].y)
             }
         }
 
@@ -669,17 +699,14 @@ private fun EqCurveGraph(
         drawPath(
             path = fillPath,
             brush = Brush.verticalGradient(
-                listOf(accent.copy(alpha = 0.28f), accent.copy(alpha = 0.04f)),
+                listOf(accent.copy(alpha = 0.30f), accent.copy(alpha = 0.04f)),
             ),
         )
         drawPath(
             path = strokePath,
             color = accent,
-            style = Stroke(width = 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            style = Stroke(width = 3.2f, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
-        for (p in pts) {
-            drawCircle(color = accent, radius = 3.5f, center = p)
-        }
     }
 }
 

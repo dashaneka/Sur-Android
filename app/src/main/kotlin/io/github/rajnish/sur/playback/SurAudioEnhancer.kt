@@ -12,7 +12,7 @@ enum class SurSoundProfile(val label: String, val tagline: String) {
     BASS("Deep Sub-Bass", "Tight sub-octave punch · zero vocal mud"),
     VOCAL("Vocal & Acoustic", "Intimate presence · airy natural detail"),
     SPATIAL("Spatial Concert", "Wide 3D soundstage · bass-locked center"),
-    CUSTOM("Custom EQ", "Your 10-band studio curve & AutoEQ"),
+    CUSTOM("Custom EQ", "Your 10-band studio curve & surgical AutoEQ"),
     OFF("Pure Bit-Perfect", "100% DSP bypass · untouched direct audio"),
     ;
 
@@ -32,10 +32,24 @@ enum class SurCrossfeedMode(val label: String) {
     STUDIO("Studio"),
 }
 
+/**
+ * Exact surgical parametric EQ filter executed directly in 64-bit Double precision
+ * at its native frequency [freqHz] and [q] factor (zero octave-band quantization).
+ */
+@Serializable
+data class SurParametricFilter(
+    val type: String = "PK", // "PK", "LSC", "HSC"
+    val freqHz: Float,
+    val gainDb: Float,
+    val q: Float = 1.4142f,
+)
+
 @Serializable
 data class SurAudioConfig(
     val profile: SurSoundProfile = SurSoundProfile.STUDIO,
     val customBandsDb: List<Float> = List(10) { 0f },
+    val parametricFilters: List<SurParametricFilter> = emptyList(),
+    val parametricPreampDb: Float = 0f,
     val stereoWidth: Float = 0.14f,
     val crossfeed: SurCrossfeedMode = SurCrossfeedMode.OFF,
     val loudnessNorm: Boolean = true,
@@ -43,6 +57,10 @@ data class SurAudioConfig(
     val analogWarmth: Boolean = true,
     val autoEqName: String? = null,
 ) {
+    /** True when exact surgical parametric filters are executing directly instead of 10-band approximation. */
+    val hasActiveParametricFilters: Boolean
+        get() = profile == SurSoundProfile.CUSTOM && parametricFilters.isNotEmpty()
+
     /** Effective 10-band EQ curve (31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz) for the active profile. */
     fun effectiveBandsDb(): FloatArray = when (profile) {
         SurSoundProfile.STUDIO -> floatArrayOf(2.2f, 2.0f, 0.4f, -0.8f, -0.2f, 0.0f, 0.8f, 1.4f, 1.8f, 2.4f)
@@ -76,11 +94,20 @@ data class SurHeadphonePreset(
     val name: String,
     val subtitle: String,
     val bandsDb: List<Float>,
+    val parametricFilters: List<SurParametricFilter> = emptyList(),
+    val preampDb: Float = 0f,
+)
+
+data class SurParsedAutoEq(
+    val bandsDb: List<Float>,
+    val parametricFilters: List<SurParametricFilter>,
+    val preampDb: Float,
 )
 
 /**
  * Parses standard AutoEQ / Wavelet (`GraphicEQ: f g; ...`) and Equalizer APO / Peace
- * (`Filter N: ON PK Fc ... Hz Gain ... dB Q ...`) text into Sur's 10 studio bands.
+ * (`Preamp: ... dB`, `Filter N: ON PK/LSC/HSC Fc ... Hz Gain ... dB Q ...`) presets.
+ * Preserves exact surgical parametric filters (`Fc`, `Q`, `Gain`) when present!
  */
 object SurAutoEqParser {
     val BAND_FREQS_HZ = floatArrayOf(31f, 62f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f)
@@ -89,72 +116,130 @@ object SurAutoEqParser {
     val BUILTIN_PRESETS: List<SurHeadphonePreset> = listOf(
         SurHeadphonePreset(
             name = "Harman 2019",
-            subtitle = "Balanced studio reference target",
+            subtitle = "Studio reference target (surgical PEQ)",
             bandsDb = listOf(2.4f, 2.0f, 0.2f, -0.9f, -0.3f, 0.0f, 1.0f, 1.6f, 1.4f, 1.8f),
+            parametricFilters = listOf(
+                SurParametricFilter("LSC", 95f, 2.4f, 0.71f),
+                SurParametricFilter("PK", 230f, -0.9f, 1.20f),
+                SurParametricFilter("PK", 3100f, 1.5f, 1.15f),
+                SurParametricFilter("HSC", 10500f, 1.8f, 0.71f),
+            ),
+            preampDb = -2.2f,
         ),
         SurHeadphonePreset(
             name = "Galaxy Buds Pro",
-            subtitle = "Crisp upper-mids & tighter sub",
-            bandsDb = listOf(1.8f, 0.8f, -0.6f, -1.4f, -0.4f, 0.6f, 1.2f, -0.4f, 1.6f, 2.2f),
+            subtitle = "Surgical upper-mid smooth & sub extension",
+            bandsDb = listOf(1.8f, 0.8f, -0.6f, -1.4f, -0.4f, 0.6f, 1.2f, -0.6f, 1.6f, 2.2f),
+            parametricFilters = listOf(
+                SurParametricFilter("LSC", 65f, 2.0f, 0.75f),
+                SurParametricFilter("PK", 240f, -1.5f, 1.10f),
+                SurParametricFilter("PK", 1850f, 1.4f, 1.60f),
+                SurParametricFilter("PK", 4400f, -1.6f, 2.80f),
+                SurParametricFilter("PK", 7800f, 1.8f, 2.00f),
+                SurParametricFilter("HSC", 12000f, 2.0f, 0.75f),
+            ),
+            preampDb = -2.2f,
         ),
         SurHeadphonePreset(
             name = "Sony XM4 / XM5",
-            subtitle = "Removes mid-bass bloat & opens air",
+            subtitle = "Cuts 140-260 Hz bloat & opens vocals",
             bandsDb = listOf(0.5f, -1.8f, -3.4f, -2.6f, -0.6f, 0.8f, 2.2f, 2.6f, 2.0f, 2.4f),
+            parametricFilters = listOf(
+                SurParametricFilter("LSC", 48f, 1.2f, 0.70f),
+                SurParametricFilter("PK", 145f, -3.8f, 0.85f),
+                SurParametricFilter("PK", 290f, -1.8f, 1.40f),
+                SurParametricFilter("PK", 2850f, 2.6f, 1.10f),
+                SurParametricFilter("PK", 5200f, 2.2f, 1.80f),
+                SurParametricFilter("HSC", 11000f, 2.4f, 0.71f),
+            ),
+            preampDb = -2.8f,
         ),
         SurHeadphonePreset(
             name = "AirPods Pro",
-            subtitle = "Deeper sub-bass & sparkling treble",
+            subtitle = "Sub-bass extension & airy sparkle",
             bandsDb = listOf(2.6f, 1.8f, 0.4f, -0.8f, 0.0f, 0.4f, 0.8f, 1.4f, 2.0f, 2.6f),
+            parametricFilters = listOf(
+                SurParametricFilter("LSC", 78f, 2.6f, 0.71f),
+                SurParametricFilter("PK", 260f, -0.9f, 1.25f),
+                SurParametricFilter("PK", 3600f, 1.4f, 1.50f),
+                SurParametricFilter("HSC", 9500f, 2.4f, 0.71f),
+            ),
+            preampDb = -2.6f,
+        ),
+        SurHeadphonePreset(
+            name = "HD 600 / 650",
+            subtitle = "Audiophile sub-bass lift & veil clear",
+            bandsDb = listOf(4.2f, 2.8f, 0.4f, -1.2f, -0.4f, 0.0f, 0.6f, 1.4f, 1.6f, 2.0f),
+            parametricFilters = listOf(
+                SurParametricFilter("LSC", 85f, 4.4f, 0.71f),
+                SurParametricFilter("PK", 210f, -1.4f, 1.15f),
+                SurParametricFilter("PK", 3400f, -1.2f, 2.20f),
+                SurParametricFilter("PK", 5600f, 1.8f, 1.90f),
+                SurParametricFilter("HSC", 11500f, 2.0f, 0.71f),
+            ),
+            preampDb = -4.2f,
         ),
     )
 
     private val GRAPHIC_PAIR = Regex("""(\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)""")
+    private val PREAMP_REGEX = Regex("""Preamp\s*:\s*(-?\d+(?:\.\d+)?)\s*dB""", RegexOption.IGNORE_CASE)
     private val APO_FILTER = Regex(
         """Filter\s+\d+\s*:\s*ON\s+(PK|LSC|HSC|LS|HS)\s+Fc\s+(\d+(?:\.\d+)?)\s*Hz\s+Gain\s+(-?\d+(?:\.\d+)?)\s*dB(?:\s+Q\s+(\d+(?:\.\d+)?))?""",
         RegexOption.IGNORE_CASE,
     )
 
-    /** Returns 10 band gains in dB (`-12f..+12f`), or null if text is not a recognized AutoEQ preset. */
-    fun parse(raw: String): List<Float>? {
+    /** Backward-compatible 10-band parse helper. */
+    fun parse(raw: String): List<Float>? = parseDetailed(raw)?.bandsDb
+
+    /** Full parser returning exact surgical parametric filters (when APO/Peace format) + 10-band curve. */
+    fun parseDetailed(raw: String): SurParsedAutoEq? {
         val text = raw.trim()
         if (text.isBlank()) return null
 
-        // 1. Equalizer APO / Peace Parametric EQ format
+        val preamp = PREAMP_REGEX.find(text)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(-18f, 6f) ?: 0f
+
+        // 1. Equalizer APO / Peace Parametric EQ format -> preserve EXACT Fc / Q / Gain filters!
         val apoMatches = APO_FILTER.findAll(text).toList()
         if (apoMatches.isNotEmpty()) {
+            val filters = ArrayList<SurParametricFilter>(apoMatches.size.coerceAtMost(16))
             val out = FloatArray(BAND_FREQS_HZ.size)
-            for (match in apoMatches) {
-                val type = match.groupValues[1].uppercase()
-                val fc = match.groupValues[2].toDoubleOrNull() ?: continue
-                val gain = match.groupValues[3].toDoubleOrNull() ?: continue
-                val q = match.groupValues[4].toDoubleOrNull()?.coerceIn(0.2, 12.0) ?: 1.41
+            for (match in apoMatches.take(16)) {
+                val rawType = match.groupValues[1].uppercase()
+                val type = when (rawType) {
+                    "LS", "LSC" -> "LSC"
+                    "HS", "HSC" -> "HSC"
+                    else -> "PK"
+                }
+                val fc = match.groupValues[2].toDoubleOrNull()?.coerceIn(16.0, 22000.0) ?: continue
+                val gain = match.groupValues[3].toDoubleOrNull()?.coerceIn(-18.0, 18.0) ?: continue
+                val q = match.groupValues[4].toDoubleOrNull()?.coerceIn(0.2, 16.0) ?: 1.4142
+                filters.add(SurParametricFilter(type, fc.toFloat(), gain.toFloat(), q.toFloat()))
+
                 for (i in BAND_FREQS_HZ.indices) {
                     val f = BAND_FREQS_HZ[i].toDouble()
                     val octDist = ln(f / fc) / ln(2.0)
                     val contrib = when (type) {
                         "PK" -> {
-                            // Bell response approximation matching parametric filter width
                             val bw = 1.0 / q
                             gain / (1.0 + (octDist / (bw * 0.65)).pow(2.0))
                         }
-                        "LSC", "LS" -> {
-                            // Low shelf transitions smoothly around fc
-                            gain / (1.0 + (f / fc).pow(2.5))
-                        }
-                        "HSC", "HS" -> {
-                            // High shelf transitions smoothly around fc
-                            gain / (1.0 + (fc / f).pow(2.5))
-                        }
+                        "LSC" -> gain / (1.0 + (f / fc).pow(2.5))
+                        "HSC" -> gain / (1.0 + (fc / f).pow(2.5))
                         else -> 0.0
                     }
                     out[i] += contrib.toFloat()
                 }
             }
-            return out.map { it.coerceIn(-12f, 12f) }
+            if (filters.isNotEmpty()) {
+                return SurParsedAutoEq(
+                    bandsDb = out.map { it.coerceIn(-12f, 12f) },
+                    parametricFilters = filters,
+                    preampDb = preamp,
+                )
+            }
         }
 
-        // 2. Wavelet / AutoEQ GraphicEQ format
+        // 2. Wavelet / AutoEQ GraphicEQ format -> interpolate cleanly onto 10 studio bands
         val body = text.substringAfter("GraphicEQ:", text)
         val points = GRAPHIC_PAIR.findAll(body)
             .mapNotNull { m ->
@@ -167,9 +252,14 @@ object SurAutoEqParser {
 
         if (points.size < 3) return null
 
-        return BAND_FREQS_HZ.map { target ->
+        val bands = BAND_FREQS_HZ.map { target ->
             interpolateLogFreq(points, target).coerceIn(-12f, 12f)
         }
+        return SurParsedAutoEq(
+            bandsDb = bands,
+            parametricFilters = emptyList(),
+            preampDb = preamp,
+        )
     }
 
     private fun interpolateLogFreq(points: List<Pair<Float, Float>>, targetHz: Float): Float {
@@ -211,7 +301,6 @@ class SurAudioEnhancer(context: Context) {
         if (!rawJson.isNullOrBlank()) {
             runCatching { return json.decodeFromString<SurAudioConfig>(rawJson) }
         }
-        // Seamless migration from v1.2.x sound_profile
         val legacy = prefs.getString("sound_profile", SurSoundProfile.STUDIO.name)
         val migratedProfile = runCatching {
             SurSoundProfile.valueOf(legacy ?: SurSoundProfile.STUDIO.name)
@@ -231,6 +320,8 @@ class SurAudioEnhancer(context: Context) {
         val updated = transform(config)
         val normalized = updated.copy(
             customBandsDb = List(10) { i -> updated.customBandsDb.getOrElse(i) { 0f }.coerceIn(-12f, 12f) },
+            parametricFilters = updated.parametricFilters.take(16),
+            parametricPreampDb = updated.parametricPreampDb.coerceIn(-18f, 6f),
             stereoWidth = updated.stereoWidth.coerceIn(0f, 1f),
         )
         persist(normalized)
@@ -253,27 +344,41 @@ class SurAudioEnhancer(context: Context) {
         }
         while (base.size < 10) base.add(0f)
         if (index in 0..9) base[index] = gainDb.coerceIn(-12f, 12f)
-        cur.copy(profile = SurSoundProfile.CUSTOM, customBandsDb = base, autoEqName = null)
+        // Switching to manual 10-band fader editing clears surgical PEQ override so sliders match 1:1
+        cur.copy(
+            profile = SurSoundProfile.CUSTOM,
+            customBandsDb = base,
+            parametricFilters = emptyList(),
+            parametricPreampDb = 0f,
+            autoEqName = null,
+        )
     }
 
-    fun applyHeadphonePreset(name: String, bandsDb: List<Float>): SurAudioConfig = updateConfig { cur ->
+    fun applyHeadphonePreset(
+        name: String,
+        bandsDb: List<Float>,
+        parametricFilters: List<SurParametricFilter> = emptyList(),
+        preampDb: Float = 0f,
+    ): SurAudioConfig = updateConfig { cur ->
         cur.copy(
             profile = SurSoundProfile.CUSTOM,
             customBandsDb = List(10) { i -> bandsDb.getOrElse(i) { 0f }.coerceIn(-12f, 12f) },
+            parametricFilters = parametricFilters.take(16),
+            parametricPreampDb = preampDb.coerceIn(-18f, 6f),
             autoEqName = name,
         )
     }
 
     fun resetCustomEq(): SurAudioConfig = updateConfig { cur ->
-        cur.copy(profile = SurSoundProfile.CUSTOM, customBandsDb = List(10) { 0f }, autoEqName = null)
+        cur.copy(
+            profile = SurSoundProfile.CUSTOM,
+            customBandsDb = List(10) { 0f },
+            parametricFilters = emptyList(),
+            parametricPreampDb = 0f,
+            autoEqName = null,
+        )
     }
 
-    fun attachToSession(@Suppress("UNUSED_PARAMETER") audioSessionId: Int) {
-        // Sur's 64-bit float Mastering DSP runs directly inside ExoPlayer's AudioSink
-        // rather than Android's 16-bit OEM DynamicsProcessing bus.
-    }
-
-    fun release() {
-        // Nothing external to release
-    }
+    fun attachToSession(@Suppress("UNUSED_PARAMETER") audioSessionId: Int) = Unit
+    fun release() = Unit
 }
