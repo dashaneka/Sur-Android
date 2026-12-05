@@ -54,6 +54,7 @@ import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.search.SearchExtractor
 import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -80,6 +81,8 @@ class YouTubeRepository {
         private val VIDEO_ID_REGEX = Regex("""(?:[?&]v=|youtu\.be/|youtube\.com/(?:shorts|embed|live)/)([A-Za-z0-9_-]{11})""")
         private val fastJson = Json { ignoreUnknownKeys = true }
 
+        private val SURROUND_ITAGS = setOf(256, 258, 327, 328, 338, 380)
+
         @Serializable
         private data class AudioCandidate(
             val url: String,
@@ -89,7 +92,68 @@ class YouTubeRepository {
             val ext: String,
             val mime: String,
             val badge: String,
+            val priorityTier: Int = 0,
         )
+
+        /**
+         * Classifies a YouTube audio track into strict preference tiers (0 = best, 4 = fallback).
+         * Guarantees clean Original Stereo audio ALWAYS beats AI auto-dubs, foreign language dubs,
+         * audio descriptions, loudness-crushed DRC tracks, and 5.1/Ambisonic spatial tracks.
+         */
+        internal fun classifyAudioTrackTier(
+            url: String,
+            xtags: String?,
+            trackId: String?,
+            displayName: String?,
+            trackTypeName: String?,
+            isDefault: Boolean?,
+            isDrcFlag: Boolean,
+            audioChannels: Int,
+            itag: Int,
+            hasMultiLanguageTracks: Boolean,
+        ): Int {
+            val lowerUrl = url.lowercase()
+            val lowerXtags = xtags.orEmpty().lowercase()
+            val lowerId = trackId.orEmpty().lowercase()
+            val lowerName = displayName.orEmpty().lowercase()
+            val upperType = trackTypeName.orEmpty().uppercase()
+
+            val isSurround = audioChannels > 2 || itag in SURROUND_ITAGS
+            val isDrc = isDrcFlag || lowerUrl.contains("drc=1") || lowerXtags.contains("drc=1")
+            val isDubbedOrDesc = upperType == "DUBBED" ||
+                upperType == "DESCRIPTIVE" ||
+                upperType == "SECONDARY" ||
+                lowerXtags.contains("acont=dubbed") ||
+                lowerXtags.contains("acont=descriptive") ||
+                lowerUrl.contains("acont%3ddubbed") ||
+                lowerUrl.contains("acont=dubbed") ||
+                lowerUrl.contains("acont%3ddescriptive") ||
+                lowerName.contains("dubbed") ||
+                lowerName.contains("descriptive") ||
+                lowerId.endsWith(".3") ||
+                lowerId.endsWith(".10")
+
+            val isExplicitOriginal = upperType == "ORIGINAL" ||
+                lowerXtags.contains("acont=original") ||
+                lowerUrl.contains("acont%3doriginal") ||
+                lowerUrl.contains("acont=original") ||
+                lowerName.contains("original") ||
+                lowerId.endsWith(".4")
+
+            return when {
+                !isDubbedOrDesc && !isDrc && !isSurround && (isExplicitOriginal || !hasMultiLanguageTracks) -> 0
+                !isDubbedOrDesc && !isDrc && !isSurround && isDefault == true -> 1
+                !isDubbedOrDesc && !isSurround && isExplicitOriginal -> 2
+                !isDubbedOrDesc && !isSurround -> 3
+                else -> 4
+            }
+        }
+
+        fun canonicalizeVideoUrl(url: String): String {
+            val trimmed = url.trim()
+            val vid = extractVideoId(trimmed) ?: return trimmed
+            return "https://www.youtube.com/watch?v=$vid"
+        }
 
         @Serializable
         private data class CachedExtraction(
@@ -110,7 +174,9 @@ class YouTubeRepository {
 
         fun attachCacheDir(cacheDir: File) {
             if (persistentCacheFile != null) return
-            val file = File(cacheDir, "sur_stream_urls.json")
+            // Remove legacy cache that may hold pre-v1.4.2 dubbed/5.1 stream URLs
+            runCatching { File(cacheDir, "sur_stream_urls.json").delete() }
+            val file = File(cacheDir, "sur_stream_urls_v2.json")
             persistentCacheFile = file
             if (!file.exists()) return
             try {
@@ -217,17 +283,21 @@ class YouTubeRepository {
             lowBandwidth: Boolean,
         ): AudioCandidate? {
             if (streams.isEmpty()) return null
+            // Always restrict to the highest-priority (lowest tier) clean original stereo tracks first!
+            val bestTier = streams.minOf { it.priorityTier }
+            val pool = streams.filter { it.priorityTier == bestTier }
             if (preferM4a) {
-                return streams.filter { it.isM4a }.maxByOrNull { it.bitrateKbps }
-                    ?: streams.maxByOrNull { it.bitrateKbps }
+                return pool.filter { it.isM4a }.maxByOrNull { it.bitrateKbps }
+                    ?: streams.filter { it.isM4a && it.priorityTier <= 3 }.maxByOrNull { it.bitrateKbps }
+                    ?: pool.maxByOrNull { it.bitrateKbps }
             }
             if (lowBandwidth) {
-                return streams.filter { it.isOpus && it.bitrateKbps in 32..80 }.minByOrNull { it.bitrateKbps }
-                    ?: streams.filter { it.isOpus }.minByOrNull { it.bitrateKbps }
-                    ?: streams.minByOrNull { it.bitrateKbps }
+                return pool.filter { it.isOpus && it.bitrateKbps in 32..80 }.minByOrNull { it.bitrateKbps }
+                    ?: pool.filter { it.isOpus }.minByOrNull { it.bitrateKbps }
+                    ?: pool.minByOrNull { it.bitrateKbps }
             }
-            return streams.filter { it.isOpus }.maxByOrNull { it.bitrateKbps }
-                ?: streams.maxByOrNull { it.bitrateKbps }
+            return pool.filter { it.isOpus }.maxByOrNull { it.bitrateKbps }
+                ?: pool.maxByOrNull { it.bitrateKbps }
         }
 
         fun isSlowConnection(context: Context): Boolean {
@@ -575,14 +645,16 @@ class YouTubeRepository {
                 if (status != "OK") return null
 
                 val formats = root["streamingData"]?.jsonObject?.get("adaptiveFormats") as? JsonArray ?: return null
-                val cleanCandidates = ArrayList<AudioCandidate>(6)
-                val fallbackCandidates = ArrayList<AudioCandidate>(6)
-                for (elem in formats) {
-                    val obj = elem as? JsonObject ?: continue
+                val audioObjs = formats.mapNotNull { it as? JsonObject }.filter {
+                    it["mimeType"]?.jsonPrimitive?.contentOrNull?.startsWith("audio/") == true &&
+                        !it["url"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+                }
+                if (audioObjs.isEmpty()) return null
+                val hasMultiLang = audioObjs.any { it["audioTrack"] is JsonObject }
+                val candidates = ArrayList<AudioCandidate>(audioObjs.size)
+                for (obj in audioObjs) {
                     val mimeRaw = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: continue
-                    if (!mimeRaw.startsWith("audio/")) continue
                     val url = obj["url"]?.jsonPrimitive?.contentOrNull ?: continue
-                    if (url.isBlank()) continue
                     val bps = obj["averageBitrate"]?.jsonPrimitive?.intOrNull
                         ?: obj["bitrate"]?.jsonPrimitive?.intOrNull
                         ?: 0
@@ -595,23 +667,21 @@ class YouTubeRepository {
                         isM4a -> Triple("m4a", "audio/mp4", "M4A")
                         else -> Triple("m4a", mimeRaw.substringBefore(';'), "AUDIO")
                     }
-                    // Reject YouTube's dynamic-range-compressed (DRC) and non-default dubbed audio variants
-                    // whenever clean original stereo masters exist!
-                    val isDrc = obj["isDrc"]?.jsonPrimitive?.contentOrNull.equals("true", ignoreCase = true) ||
-                        url.contains("drc=1", ignoreCase = true) ||
-                        (obj["xtags"]?.jsonPrimitive?.contentOrNull?.contains("drc=1", ignoreCase = true) == true)
                     val audioTrack = obj["audioTrack"] as? JsonObject
-                    val isNonDefaultDub = audioTrack != null &&
-                        audioTrack["audioIsDefault"]?.jsonPrimitive?.contentOrNull.equals("false", ignoreCase = true)
-
-                    val candidate = AudioCandidate(url, isOpus, isM4a, kbps, ext, mime, badge)
-                    if (!isDrc && !isNonDefaultDub) {
-                        cleanCandidates.add(candidate)
-                    } else {
-                        fallbackCandidates.add(candidate)
-                    }
+                    val tier = classifyAudioTrackTier(
+                        url = url,
+                        xtags = obj["xtags"]?.jsonPrimitive?.contentOrNull,
+                        trackId = audioTrack?.get("id")?.jsonPrimitive?.contentOrNull,
+                        displayName = audioTrack?.get("displayName")?.jsonPrimitive?.contentOrNull,
+                        trackTypeName = null,
+                        isDefault = audioTrack?.get("audioIsDefault")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull(),
+                        isDrcFlag = obj["isDrc"]?.jsonPrimitive?.contentOrNull.equals("true", ignoreCase = true),
+                        audioChannels = obj["audioChannels"]?.jsonPrimitive?.intOrNull ?: 2,
+                        itag = obj["itag"]?.jsonPrimitive?.intOrNull ?: 0,
+                        hasMultiLanguageTracks = hasMultiLang,
+                    )
+                    candidates.add(AudioCandidate(url, isOpus, isM4a, kbps, ext, mime, badge, tier))
                 }
-                val candidates = if (cleanCandidates.isNotEmpty()) cleanCandidates else fallbackCandidates
                 if (candidates.isEmpty()) return null
 
                 val vd = root["videoDetails"]?.jsonObject
@@ -727,6 +797,9 @@ class YouTubeRepository {
                         if (npStreams.isEmpty()) {
                             throw IOException("No playable audio stream found for this track")
                         }
+                        val hasMultiLangNp = npStreams.any {
+                            it.audioTrackType != null || !it.audioTrackId.isNullOrBlank()
+                        }
                         val candidates = npStreams.map { s ->
                             val fmt = s.format
                             val isOpus = fmt == MediaFormat.WEBMA_OPUS || fmt == MediaFormat.OPUS || fmt == MediaFormat.WEBMA
@@ -738,6 +811,18 @@ class YouTubeRepository {
                                 MediaFormat.MP3 -> Triple("mp3", "audio/mpeg", "MP3")
                                 else -> Triple("m4a", fmt?.mimeType ?: "audio/mp4", (fmt?.suffix ?: "AUDIO").uppercase())
                             }
+                            val tier = classifyAudioTrackTier(
+                                url = s.content,
+                                xtags = null,
+                                trackId = s.audioTrackId,
+                                displayName = s.audioTrackName,
+                                trackTypeName = s.audioTrackType?.name,
+                                isDefault = s.audioTrackType == AudioTrackType.ORIGINAL,
+                                isDrcFlag = false,
+                                audioChannels = s.itagItem?.audioChannels?.takeIf { it > 0 } ?: 2,
+                                itag = s.itag,
+                                hasMultiLanguageTracks = hasMultiLangNp,
+                            )
                             AudioCandidate(
                                 url = s.content,
                                 isOpus = isOpus,
@@ -746,6 +831,7 @@ class YouTubeRepository {
                                 ext = ext,
                                 mime = mime,
                                 badge = badge,
+                                priorityTier = tier,
                             )
                         }
                         val thumb = extractor.thumbnails.maxByOrNull { it.width }?.url

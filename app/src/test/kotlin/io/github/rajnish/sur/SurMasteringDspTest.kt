@@ -3,6 +3,7 @@ package io.github.rajnish.sur
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.util.UnstableApi
+import io.github.rajnish.sur.data.YouTubeRepository
 import io.github.rajnish.sur.playback.SurAudioConfig
 import io.github.rajnish.sur.playback.SurAutoEqParser
 import io.github.rajnish.sur.playback.SurCrossfeedMode
@@ -165,5 +166,69 @@ class SurMasteringDspTest {
         assertEquals(4.5f, rg!!, 0.05f)
 
         assertNull(SurReplayGainReader.parseLoudnessFromHeaderBytes("plain audio header".toByteArray()))
+    }
+
+    @Test
+    fun youtubeAudioTrackSelectorAlwaysPrefersCleanOriginalStereoOverDubsAndSurround() {
+        val originalStereo = YouTubeRepository.classifyAudioTrackTier(
+            url = "https://rr1.googlevideo.com/videoplayback?itag=251&xtags=acont%3Doriginal",
+            xtags = "acont=original",
+            trackId = "hi.4",
+            displayName = "Hindi (India) original",
+            trackTypeName = "ORIGINAL",
+            isDefault = false, // Even if hl=en marked an AI dub as default!
+            isDrcFlag = false,
+            audioChannels = 2,
+            itag = 251,
+            hasMultiLanguageTracks = true,
+        )
+        val aiEnglishDub = YouTubeRepository.classifyAudioTrackTier(
+            url = "https://rr1.googlevideo.com/videoplayback?itag=251&xtags=acont%3Ddubbed-auto",
+            xtags = "acont=dubbed-auto",
+            trackId = "en.3",
+            displayName = "English (US) (auto-dubbed)",
+            trackTypeName = "DUBBED",
+            isDefault = true,
+            isDrcFlag = false,
+            audioChannels = 2,
+            itag = 251,
+            hasMultiLanguageTracks = true,
+        )
+        val surround51 = YouTubeRepository.classifyAudioTrackTier(
+            url = "https://rr1.googlevideo.com/videoplayback?itag=258",
+            xtags = "acont=original",
+            trackId = "hi.4",
+            displayName = "Hindi original",
+            trackTypeName = "ORIGINAL",
+            isDefault = true,
+            isDrcFlag = false,
+            audioChannels = 6,
+            itag = 258,
+            hasMultiLanguageTracks = true,
+        )
+        val drcOriginal = YouTubeRepository.classifyAudioTrackTier(
+            url = "https://rr1.googlevideo.com/videoplayback?itag=251&xtags=acont%3Doriginal%3Adrc%3D1",
+            xtags = "acont=original:drc=1",
+            trackId = "hi.4",
+            displayName = "Hindi original",
+            trackTypeName = "ORIGINAL",
+            isDefault = true,
+            isDrcFlag = true,
+            audioChannels = 2,
+            itag = 251,
+            hasMultiLanguageTracks = true,
+        )
+
+        assertEquals(0, originalStereo)
+        assertTrue("Clean original stereo must beat AI dub", originalStereo < aiEnglishDub)
+        assertTrue("Clean original stereo must beat 5.1 surround", originalStereo < surround51)
+        assertTrue("Clean original stereo must beat DRC original", originalStereo < drcOriginal)
+        assertEquals(4, aiEnglishDub)
+        assertEquals(4, surround51)
+
+        assertEquals(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            YouTubeRepository.canonicalizeVideoUrl("https://youtu.be/dQw4w9WgXcQ?si=abcdef12345"),
+        )
     }
 }

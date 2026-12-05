@@ -4110,7 +4110,14 @@ private fun SettingsSheetContent(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Skip Silence", color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Skip Silence", color = Color.White, fontWeight = FontWeight.Medium)
+                        Text(
+                            "Trims quiet pauses · keep off for spoken videos",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Switch(checked = skipSilence, onCheckedChange = { onToggleSkipSilence() }, colors = switchColors)
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.06f))

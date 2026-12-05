@@ -12,6 +12,7 @@ import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -518,7 +519,6 @@ class SurPlaybackService : MediaSessionService() {
 
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
-            .setConstantBitrateSeekingAlwaysEnabled(true)
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -1531,6 +1531,7 @@ class SurPlaybackService : MediaSessionService() {
             if (dualCrossfadeJob?.isActive != true) {
                 p.volume = 1f
             }
+            p.playbackParameters = PlaybackParameters.DEFAULT
             syncExoRepeatMode()
             p.setMediaItem(buildMediaItem(track), startPositionMs)
             p.prepare()

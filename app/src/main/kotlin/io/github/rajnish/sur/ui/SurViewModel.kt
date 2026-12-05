@@ -686,10 +686,11 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
         if (SurFormatters.looksLikePlaylistUrl(url)) {
             importPlaylistUrl(url)
         } else {
+            val canonicalUrl = YouTubeRepository.canonicalizeVideoUrl(url)
             postMessage("Opening shared link in Sur...")
             viewModelScope.launch {
                 try {
-                    val hits = ytRepo.search(url)
+                    val hits = ytRepo.search(canonicalUrl)
                     val first = hits.firstOrNull()
                     if (first != null) {
                         val track = SurTrack(
