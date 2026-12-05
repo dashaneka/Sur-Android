@@ -2705,27 +2705,41 @@ private fun NowPlayingScreen(
             )
             Spacer(Modifier.height(6.dp))
 
-            // Clean top bar: collapse on left, TRUE screen-centered status below pill, compact utility icons on right
-            Box(
+            // Clean symmetrical top bar: 2 icons left + exact screen-centered status + 2 icons right (zero overlap on any screen width)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(44.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(
-                    onClick = onCollapse,
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .size(40.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Icon(
-                        Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = "Collapse",
-                        tint = Color.White.copy(alpha = 0.92f),
-                        modifier = Modifier.size(30.dp),
-                    )
+                    IconButton(
+                        onClick = onCollapse,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Collapse",
+                            tint = Color.White.copy(alpha = 0.92f),
+                            modifier = Modifier.size(28.dp),
+                        )
+                    }
+                    IconButton(onClick = onOpenSleepTimer, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.Rounded.Bedtime,
+                            contentDescription = "Sleep & Playback",
+                            tint = if (state.sleepTimer.active) accent else Color.White.copy(alpha = 0.80f),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
                 Column(
-                    modifier = Modifier.align(Alignment.Center),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
@@ -2735,9 +2749,11 @@ private fun NowPlayingScreen(
                             else -> "NOW PLAYING"
                         },
                         style = MaterialTheme.typography.labelMedium,
-                        letterSpacing = 1.4.sp,
+                        letterSpacing = 1.2.sp,
                         color = Color.White.copy(alpha = 0.72f),
                         textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     if (state.sleepTimer.active) {
                         Text(
@@ -2745,22 +2761,15 @@ private fun NowPlayingScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = accent,
                             textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
                 Row(
-                    modifier = Modifier.align(Alignment.CenterEnd),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    IconButton(onClick = onOpenSleepTimer, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            Icons.Rounded.Bedtime,
-                            contentDescription = "Sleep & Playback",
-                            tint = if (state.sleepTimer.active) accent else Color.White.copy(alpha = 0.80f),
-                            modifier = Modifier.size(21.dp),
-                        )
-                    }
                     IconButton(onClick = onToggleLyrics, modifier = Modifier.size(36.dp)) {
                         Icon(
                             Icons.Rounded.Lyrics,

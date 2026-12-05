@@ -318,6 +318,18 @@ class SurPlaybackService : MediaSessionService() {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (suppressTransitionCallback) return
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+                val st = SurPlaybackHub.state.value.sleepTimer
+                if (st.active && st.endOfTrack) {
+                    exoPlayer?.pause()
+                    cancelSleepTimer(notify = false)
+                    SurPlaybackHub.emitEvent("Sleep timer paused at end of track")
+                    return
+                }
+                exoPlayer?.volume = 1f
+                SurPlaybackHub.updateState { it.copy(positionMs = 0L) }
+                return
+            }
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                 // Handle End-of-Track sleep timer cleanly
                 val st = SurPlaybackHub.state.value.sleepTimer
@@ -327,6 +339,7 @@ class SurPlaybackService : MediaSessionService() {
                     SurPlaybackHub.emitEvent("Sleep timer paused at end of track")
                     return
                 }
+                gaplessNextQueuedForPos = -1
                 // Gapless transition into the pre-buffered next track succeeded!
                 val advanced = queue.advance(manual = false)
                 if (advanced != null) {
@@ -711,7 +724,8 @@ class SurPlaybackService : MediaSessionService() {
     fun skipNext() {
         val p = exoPlayer
         // Ultra-fast path (<20ms): if next track is already pre-buffered in ExoPlayer, jump straight to it!
-        if (p != null && gaplessNextQueuedForPos == queue.position && p.hasNextMediaItem()) {
+        // Never use gapless shortcut under Repeat One (ExoPlayer holds only the looping current item).
+        if (p != null && queue.repeat != SurRepeatMode.ONE && gaplessNextQueuedForPos == queue.position && p.hasNextMediaItem()) {
             val advanced = queue.advance(manual = true)
             if (advanced != null) {
                 resolveJob?.cancel()
@@ -771,8 +785,27 @@ class SurPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun clearStaleGaplessNext() {
+        prefetchJob?.cancel()
+        gaplessNextQueuedForPos = -1
+        val p = exoPlayer ?: return
+        val curIdx = p.currentMediaItemIndex
+        if (curIdx >= 0 && p.mediaItemCount > curIdx + 1) {
+            p.removeMediaItems(curIdx + 1, p.mediaItemCount)
+        }
+    }
+
+    private fun syncExoRepeatMode() {
+        exoPlayer?.repeatMode = if (queue.repeat == SurRepeatMode.ONE) {
+            Player.REPEAT_MODE_ONE
+        } else {
+            Player.REPEAT_MODE_OFF
+        }
+    }
+
     fun toggleShuffle(): Boolean {
         val on = queue.toggleShuffle()
+        clearStaleGaplessNext()
         syncQueueState()
         schedulePrefetchAndGapless()
         return on
@@ -780,6 +813,12 @@ class SurPlaybackService : MediaSessionService() {
 
     fun cycleRepeat(): SurRepeatMode {
         val mode = queue.cycleRepeat()
+        clearStaleGaplessNext()
+        syncExoRepeatMode()
+        if (mode == SurRepeatMode.ONE) {
+            stopCrossfadeDeck()
+            exoPlayer?.volume = 1f
+        }
         syncQueueState()
         schedulePrefetchAndGapless()
         return mode
@@ -951,7 +990,8 @@ class SurPlaybackService : MediaSessionService() {
             val buf = p.bufferedPosition.coerceAtLeast(0L)
             val dur = p.duration.takeIf { it > 0L } ?: SurPlaybackHub.state.value.durationMs
             // True Equal-Power Dual-Deck Overlapping Crossfade when enabled & next track is ready!
-            if (crossfadeSecs > 0 && p.isPlaying && dur > 14_000L &&
+            // Disabled during Repeat One so a looping track never overlaps itself into two simultaneous voices.
+            if (crossfadeSecs > 0 && queue.repeat != SurRepeatMode.ONE && p.isPlaying && dur > 14_000L &&
                 volumeFadeJob?.isActive != true && dualCrossfadeJob?.isActive != true &&
                 !SurPlaybackHub.state.value.sleepTimer.active &&
                 canAdvanceOrRadio()
@@ -1332,6 +1372,13 @@ class SurPlaybackService : MediaSessionService() {
 
     private fun schedulePrefetchAndGapless() {
         prefetchJob?.cancel()
+        syncExoRepeatMode()
+        // Under Repeat One, ExoPlayer natively loops the single current MediaItem seamlessly —
+        // never enqueue a second MediaItem after it.
+        if (queue.repeat == SurRepeatMode.ONE) {
+            clearStaleGaplessNext()
+            return
+        }
         val curPos = queue.position
         var nextPos = queue.peekNext(manual = false)
 
@@ -1481,7 +1528,10 @@ class SurPlaybackService : MediaSessionService() {
         val p = exoPlayer ?: return
         suppressTransitionCallback = true
         try {
-            p.volume = 1f
+            if (dualCrossfadeJob?.isActive != true) {
+                p.volume = 1f
+            }
+            syncExoRepeatMode()
             p.setMediaItem(buildMediaItem(track), startPositionMs)
             p.prepare()
             p.playWhenReady = true
