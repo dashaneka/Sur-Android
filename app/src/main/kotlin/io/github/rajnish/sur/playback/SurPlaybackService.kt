@@ -231,6 +231,7 @@ class SurPlaybackService : MediaSessionService() {
 
     private var resolveJob: Job? = null
     private var prefetchJob: Job? = null
+    private var radioJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var retryJob: Job? = null
     private var fullTrackCacheJob: Job? = null
@@ -1045,12 +1046,27 @@ class SurPlaybackService : MediaSessionService() {
         SurWidgetProvider.requestUpdate(applicationContext)
     }
 
-    /* ── Auto-Related Radio (#7) ────────────────────────────────────────── */
+    /* ── YouTube Music Smart Radio (#7) ────────────────────────────────── */
 
-    private fun appendRadioTracksIfAvailable(): Boolean {
+    private fun upcomingTrackCount(): Int {
+        if (queue.position < 0) return 0
+        return (queue.size - 1 - queue.position).coerceAtLeast(0)
+    }
+
+    private fun appendRadioTracksIfAvailable(limit: Int = 15, silent: Boolean = false): Boolean {
         if (!radioEnabled || lastRelated.isEmpty()) return false
-        val existingUrls = queue.orderedTracks().mapNotNull { it.pageUrl }.toSet()
-        val fresh = lastRelated.filter { it.pageUrl !in existingUrls }.take(5)
+        val existingTracks = queue.orderedTracks()
+        val existingUrls = existingTracks.mapNotNull { it.pageUrl?.let(YouTubeRepository::canonicalizeVideoUrl) }.toSet()
+        val existingTitles = existingTracks.map { it.title }.toMutableList()
+        val fresh = ArrayList<SurSearchResult>(limit)
+        for (item in lastRelated) {
+            if (fresh.size >= limit) break
+            val canonUrl = YouTubeRepository.canonicalizeVideoUrl(item.pageUrl)
+            if (canonUrl in existingUrls) continue
+            if (existingTitles.any { YouTubeRepository.isSameSongTitle(it, item.title) }) continue
+            existingTitles.add(item.title)
+            fresh.add(item.copy(pageUrl = canonUrl))
+        }
         if (fresh.isEmpty()) return false
         for (item in fresh) {
             queue.append(
@@ -1066,7 +1082,9 @@ class SurPlaybackService : MediaSessionService() {
                 ),
             )
         }
-        SurPlaybackHub.emitEvent("Auto-Radio added ${fresh.size} up next")
+        if (!silent) {
+            SurPlaybackHub.emitEvent("Up Next: ${fresh.size} similar songs")
+        }
         return true
     }
 
@@ -1168,6 +1186,7 @@ class SurPlaybackService : MediaSessionService() {
         val rawTrack = queue.current() ?: return
         resolveJob?.cancel()
         prefetchJob?.cancel()
+        radioJob?.cancel()
         retryJob?.cancel()
         bufferingIndicatorJob?.cancel()
         volumeFadeJob?.cancel()
@@ -1225,6 +1244,10 @@ class SurPlaybackService : MediaSessionService() {
             startSingleMediaItem(track)
             recordHistory(track)
             schedulePrefetchAndGapless()
+            // Even if a searched song was already saved offline, fill Up Next with similar Radio tracks!
+            if (radioEnabled && pageUrl != null && upcomingTrackCount() < 2) {
+                fetchRelatedInBackground(pageUrl, track.title)
+            }
             return
         }
 
@@ -1236,6 +1259,9 @@ class SurPlaybackService : MediaSessionService() {
             val updated = applyResolved(track, cached)
             masteringDspProcessor?.setTrackLoudnessDb(cached.loudnessDb)
             queue.replaceCurrent(updated)
+            if (radioEnabled && cached.related.isNotEmpty() && upcomingTrackCount() < 2) {
+                appendRadioTracksIfAvailable(limit = 15, silent = true)
+            }
             syncQueueState()
             SurPlaybackHub.updateState {
                 it.copy(
@@ -1252,7 +1278,7 @@ class SurPlaybackService : MediaSessionService() {
             SurWidgetProvider.requestUpdate(applicationContext)
             schedulePrefetchAndGapless()
             if (cached.related.isEmpty() && radioEnabled) {
-                fetchRelatedInBackground(pageUrl)
+                fetchRelatedInBackground(pageUrl, updated.title)
             }
             return
         }
@@ -1277,6 +1303,9 @@ class SurPlaybackService : MediaSessionService() {
                 val updated = applyResolved(track, resolved)
                 masteringDspProcessor?.setTrackLoudnessDb(resolved.loudnessDb)
                 queue.replaceCurrent(updated)
+                if (radioEnabled && resolved.related.isNotEmpty() && upcomingTrackCount() < 2) {
+                    appendRadioTracksIfAvailable(limit = 15, silent = true)
+                }
                 syncQueueState()
                 SurPlaybackHub.updateState {
                     it.copy(
@@ -1290,7 +1319,7 @@ class SurPlaybackService : MediaSessionService() {
                 SurWidgetProvider.requestUpdate(applicationContext)
                 schedulePrefetchAndGapless()
                 if (resolved.related.isEmpty() && radioEnabled) {
-                    fetchRelatedInBackground(pageUrl)
+                    fetchRelatedInBackground(pageUrl, updated.title)
                 }
             } catch (e: Exception) {
                 SurPlaybackHub.updateState { it.copy(isLoadingTrack = false, isPlaying = false) }
@@ -1300,11 +1329,21 @@ class SurPlaybackService : MediaSessionService() {
         }
     }
 
-    private fun fetchRelatedInBackground(pageUrl: String) {
-        serviceScope.launch(Dispatchers.IO) {
-            val rel = ytRepo.fetchRelatedLazy(pageUrl)
-            if (rel.isNotEmpty() && queue.current()?.pageUrl == pageUrl) {
+    private fun fetchRelatedInBackground(pageUrl: String, seedTitle: String) {
+        radioJob?.cancel()
+        val canonicalSeed = YouTubeRepository.canonicalizeVideoUrl(pageUrl)
+        radioJob = serviceScope.launch {
+            val rel = ytRepo.fetchRelatedLazy(canonicalSeed, seedTitle)
+            val cur = queue.current()
+            val curCanonical = cur?.pageUrl?.let(YouTubeRepository::canonicalizeVideoUrl)
+            if (rel.isNotEmpty() && curCanonical == canonicalSeed) {
                 lastRelated = rel
+                if (radioEnabled && upcomingTrackCount() < 2) {
+                    if (appendRadioTracksIfAvailable(limit = 15, silent = true)) {
+                        syncQueueState()
+                        schedulePrefetchAndGapless()
+                    }
+                }
             }
         }
     }
@@ -1382,11 +1421,15 @@ class SurPlaybackService : MediaSessionService() {
         val curPos = queue.position
         var nextPos = queue.peekNext(manual = false)
 
-        // If we are on the last track of an online queue & Radio is on, extend the queue proactively!
-        if (nextPos < 0 && radioEnabled && queue.current()?.isOnline == true && lastRelated.isNotEmpty()) {
-            if (appendRadioTracksIfAvailable()) {
+        // If we are near the end of an online radio queue & Radio is on, extend seamlessly!
+        if (nextPos < 0 && radioEnabled && queue.current()?.pageUrl != null) {
+            if (appendRadioTracksIfAvailable(limit = 15, silent = true)) {
                 syncQueueState()
                 nextPos = queue.peekNext(manual = false)
+            } else {
+                queue.current()?.let { cur ->
+                    cur.pageUrl?.let { url -> fetchRelatedInBackground(url, cur.title) }
+                }
             }
         }
         if (nextPos < 0) return
@@ -1597,6 +1640,7 @@ class SurPlaybackService : MediaSessionService() {
         SurPlaybackHub.detach(this)
         resolveJob?.cancel()
         prefetchJob?.cancel()
+        radioJob?.cancel()
         retryJob?.cancel()
         fullTrackCacheJob?.cancel()
         prebufferJobs.values.forEach { it.cancel() }

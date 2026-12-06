@@ -231,4 +231,81 @@ class SurMasteringDspTest {
             YouTubeRepository.canonicalizeVideoUrl("https://youtu.be/dQw4w9WgXcQ?si=abcdef12345"),
         )
     }
+
+    @Test
+    fun youtubeMusicSmartRadioParsesRecommendationsAndDeduplicatesSameSong() {
+        assertTrue(
+            YouTubeRepository.isSameSongTitle(
+                "Tere Mast Mast Do Nain",
+                "Dabangg: Tere Mast Mast Do Nain 8K Song | Salman Khan",
+            ),
+        )
+        assertTrue(
+            YouTubeRepository.isSameSongTitle(
+                "Tere Mast Mast Do Nain (Full Video)",
+                "Tere Mast Mast Do Nain Slowed Reverb Lyrics",
+            ),
+        )
+        assertTrue(
+            !YouTubeRepository.isSameSongTitle(
+                "Tere Mast Mast Do Nain",
+                "Dagabaaz Re",
+            ),
+        )
+        assertEquals(226L, YouTubeRepository.parseLengthTextSeconds("3:46"))
+        assertEquals(3735L, YouTubeRepository.parseLengthTextSeconds("1:02:15"))
+
+        val sampleNextJson = """
+            {
+              "contents": {
+                "items": [
+                  {
+                    "playlistPanelVideoRenderer": {
+                      "videoId": "oyLVu753XJw",
+                      "title": {"runs": [{"text": "Tere Mast Mast Do Nain"}]},
+                      "shortBylineText": {"runs": [{"text": "Rahat Fateh Ali Khan"}]},
+                      "lengthText": {"runs": [{"text": "3:22"}]}
+                    }
+                  },
+                  {
+                    "playlistPanelVideoRenderer": {
+                      "videoId": "qTxpIeyo-_g",
+                      "title": {"runs": [{"text": "Dabangg: Tere Mast Mast Do Nain 8K Full Song"}]},
+                      "shortBylineText": {"runs": [{"text": "T-Series"}]},
+                      "lengthText": {"runs": [{"text": "3:45"}]}
+                    }
+                  },
+                  {
+                    "playlistPanelVideoRenderer": {
+                      "videoId": "0KozfDYK1EU",
+                      "title": {"runs": [{"text": "Dagabaaz Re"}]},
+                      "shortBylineText": {"runs": [{"text": "Rahat Fateh Ali Khan"}]},
+                      "lengthText": {"runs": [{"text": "3:46"}]},
+                      "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/0KozfDYK1EU/hqdefault.jpg", "width": 480}]}
+                    }
+                  },
+                  {
+                    "playlistPanelVideoRenderer": {
+                      "videoId": "A5pSnIwbpaM",
+                      "title": {"runs": [{"text": "Saiyaara"}]},
+                      "shortBylineText": {"runs": [{"text": "Mohit Chauhan"}]},
+                      "lengthText": {"runs": [{"text": "3:31"}]}
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val radio = YouTubeRepository.parseNextRadioJson(
+            rawJson = sampleNextJson,
+            seedVideoId = "oyLVu753XJw",
+            seedTitle = "Tere Mast Mast Do Nain",
+        )
+        assertEquals(2, radio.size)
+        assertEquals("Dagabaaz Re", radio[0].title)
+        assertEquals("Rahat Fateh Ali Khan", radio[0].artist)
+        assertEquals(226L, radio[0].durationSecs)
+        assertEquals("Saiyaara", radio[1].title)
+    }
 }

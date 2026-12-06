@@ -547,21 +547,20 @@ class SurViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playSearchResult(result: SurSearchResult) {
-        val allResults = _uiState.value.searchResults
-        val idx = allResults.indexOfFirst { it.pageUrl == result.pageUrl }.coerceAtLeast(0)
-        val tracks = (allResults.ifEmpty { listOf(result) }).map { r ->
-            SurTrack(
-                id = "online:${r.pageUrl}",
-                title = r.title,
-                artist = r.artist,
-                uri = "",
-                isOnline = true,
-                pageUrl = r.pageUrl,
-                artworkUri = r.thumbnailUrl,
-                durationMs = (r.durationSecs.coerceAtLeast(0L)) * 1000L,
-            )
-        }
-        playQueue(tracks, idx)
+        // Start only the tapped search result so YouTube Music Smart Radio (RDAMVM)
+        // queues genuinely similar songs next instead of duplicate search results!
+        val canonicalUrl = YouTubeRepository.canonicalizeVideoUrl(result.pageUrl)
+        val track = SurTrack(
+            id = "online:$canonicalUrl",
+            title = result.title,
+            artist = result.artist,
+            uri = "",
+            isOnline = true,
+            pageUrl = canonicalUrl,
+            artworkUri = result.thumbnailUrl,
+            durationMs = (result.durationSecs.coerceAtLeast(0L)) * 1000L,
+        )
+        playQueue(listOf(track), 0)
     }
 
     fun addSearchResultToQueue(result: SurSearchResult) {

@@ -28,6 +28,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
@@ -74,8 +75,16 @@ class YouTubeRepository {
         private const val STREAM_CACHE_TTL_MS = 30 * 60_000L
         private const val SEARCH_CACHE_TTL_MS = 10 * 60_000L
         private const val INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        private const val YT_MUSIC_NEXT_URL = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
+        private const val YT_NEXT_URL = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
         private const val INNERTUBE_VR_UA =
             "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        private val TITLE_NOISE_WORDS = setOf(
+            "full", "video", "song", "official", "lyrical", "lyrics", "lyric", "hd", "4k", "8k",
+            "audio", "with", "remix", "slowed", "reverb", "status", "cover", "karaoke", "from",
+            "feat", "ft", "mv", "music", "version", "lofi", "lo", "fi", "whatsapp", "reels", "short",
+            "shorts", "releasing", "new", "latest", "best", "hit", "hits", "jukebox",
+        )
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val CONTENT_RANGE_TOTAL = Regex("""bytes\s+\d+-\d+/(\d+)""")
         private val VIDEO_ID_REGEX = Regex("""(?:[?&]v=|youtu\.be/|youtube\.com/(?:shorts|embed|live)/)([A-Za-z0-9_-]{11})""")
@@ -153,6 +162,129 @@ class YouTubeRepository {
             val trimmed = url.trim()
             val vid = extractVideoId(trimmed) ?: return trimmed
             return "https://www.youtube.com/watch?v=$vid"
+        }
+
+        internal fun coreSongTokens(title: String): Set<String> {
+            return title.lowercase()
+                .replace(Regex("""[\(\[\{].*?[\)\]\}]"""), " ")
+                .replace(Regex("""[^a-z0-9\u0900-\u097f]+"""), " ")
+                .trim()
+                .split(' ')
+                .filter { it.length >= 2 && it !in TITLE_NOISE_WORDS }
+                .toSet()
+        }
+
+        /**
+         * Detects whether two YouTube titles are different uploads/versions of the same song
+         * (e.g., "Tere Mast Mast Do Nain" vs "Dabangg: Tere Mast Mast Do Nain 8K Song | Salman Khan")
+         * so Smart Radio always queues genuinely different similar songs.
+         */
+        internal fun isSameSongTitle(titleA: String, titleB: String): Boolean {
+            if (titleA.isBlank() || titleB.isBlank()) return false
+            val normA = titleA.lowercase().replace(Regex("""[^a-z0-9\u0900-\u097f]+"""), " ").trim()
+            val normB = titleB.lowercase().replace(Regex("""[^a-z0-9\u0900-\u097f]+"""), " ").trim()
+            if (normA == normB) return true
+            val tokA = coreSongTokens(titleA)
+            val tokB = coreSongTokens(titleB)
+            if (tokA.isEmpty() || tokB.isEmpty()) return false
+            val smaller = minOf(tokA.size, tokB.size)
+            val intersection = tokA.count { it in tokB }
+            return (smaller >= 2 && intersection == smaller) ||
+                (smaller >= 3 && intersection.toFloat() / smaller.toFloat() >= 0.72f)
+        }
+
+        internal fun parseLengthTextSeconds(raw: String?): Long {
+            val s = raw?.trim().orEmpty()
+            if (s.isBlank()) return 0L
+            val parts = s.split(':').mapNotNull { it.trim().toLongOrNull() }
+            return when (parts.size) {
+                2 -> parts[0] * 60L + parts[1]
+                3 -> parts[0] * 3600L + parts[1] * 60L + parts[2]
+                else -> 0L
+            }
+        }
+
+        internal fun parseNextRadioJson(
+            rawJson: String,
+            seedVideoId: String,
+            seedTitle: String = "",
+            maxItems: Int = 20,
+        ): List<SurSearchResult> {
+            val root = runCatching { fastJson.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
+            val out = ArrayList<SurSearchResult>(maxItems)
+            val seenIds = HashSet<String>().apply { if (seedVideoId.isNotBlank()) add(seedVideoId) }
+            val seenTitles = ArrayList<String>().apply { if (seedTitle.isNotBlank()) add(seedTitle) }
+
+            fun joinRuns(obj: JsonObject?): String {
+                val runs = obj?.get("runs") as? JsonArray ?: return ""
+                return buildString {
+                    for (r in runs) {
+                        val t = (r as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+                        if (!t.isNullOrEmpty()) append(t)
+                    }
+                }.trim()
+            }
+
+            fun firstRun(obj: JsonObject?): String {
+                val runs = obj?.get("runs") as? JsonArray ?: return ""
+                for (r in runs) {
+                    val t = (r as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!t.isNullOrBlank() && t != "•" && t != "·") return t
+                }
+                return ""
+            }
+
+            fun walk(elem: JsonElement) {
+                if (out.size >= maxItems) return
+                when (elem) {
+                    is JsonObject -> {
+                        val panel = elem["playlistPanelVideoRenderer"] as? JsonObject
+                        if (panel != null) {
+                            val vid = panel["videoId"]?.jsonPrimitive?.contentOrNull
+                            val title = joinRuns(panel["title"] as? JsonObject)
+                                .ifBlank { panel["title"]?.jsonObject?.get("simpleText")?.jsonPrimitive?.contentOrNull.orEmpty() }
+                            if (!vid.isNullOrBlank() && title.isNotBlank() && vid !in seenIds) {
+                                val durSecs = parseLengthTextSeconds(
+                                    joinRuns(panel["lengthText"] as? JsonObject)
+                                        .ifBlank { panel["lengthText"]?.jsonObject?.get("simpleText")?.jsonPrimitive?.contentOrNull },
+                                )
+                                val validDur = durSecs == 0L || durSecs in 45L..900L
+                                val isDupSong = seenTitles.any { isSameSongTitle(it, title) }
+                                if (validDur && !isDupSong) {
+                                    val artist = firstRun(panel["shortBylineText"] as? JsonObject)
+                                        .ifBlank { firstRun(panel["longBylineText"] as? JsonObject) }
+                                        .ifBlank { "YouTube Music" }
+                                    val thumbs = panel["thumbnail"]?.jsonObject?.get("thumbnails") as? JsonArray
+                                    val thumbUrl = thumbs
+                                        ?.mapNotNull { it as? JsonObject }
+                                        ?.maxByOrNull { it["width"]?.jsonPrimitive?.intOrNull ?: 0 }
+                                        ?.get("url")?.jsonPrimitive?.contentOrNull
+                                    seenIds.add(vid)
+                                    seenTitles.add(title)
+                                    out.add(
+                                        SurSearchResult(
+                                            title = title,
+                                            artist = artist,
+                                            durationSecs = durSecs,
+                                            pageUrl = "https://www.youtube.com/watch?v=$vid",
+                                            thumbnailUrl = thumbUrl,
+                                        ),
+                                    )
+                                }
+                            }
+                            return
+                        }
+                        for (v in elem.values) walk(v)
+                    }
+                    is JsonArray -> {
+                        for (item in elem) walk(item)
+                    }
+                    else -> Unit
+                }
+            }
+
+            walk(root)
+            return out
         }
 
         @Serializable
@@ -714,35 +846,101 @@ class YouTubeRepository {
         }
     }
 
-    /** Lazy Auto-Radio related-track fetch called only in the background AFTER playback starts. */
-    suspend fun fetchRelatedLazy(pageUrl: String): List<SurSearchResult> = withContext(Dispatchers.IO) {
-        try {
-            ensureInit()
-            val extractor = ServiceList.YouTube.getStreamExtractor(pageUrl)
-            extractor.fetchPage()
-            val related = extractor.relatedItems?.items
-                ?.filterIsInstance<StreamInfoItem>()
-                ?.filter { it.duration in 30..1200 && it.url != pageUrl }
-                ?.take(10)
-                ?.map { item ->
-                    SurSearchResult(
-                        title = item.name.ifBlank { "Untitled" },
-                        artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
-                        durationSecs = item.duration,
-                        pageUrl = item.url,
-                        thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
-                    )
+    private fun fetchYouTubeMusicRadio(videoId: String, seedTitle: String): List<SurSearchResult> {
+        val locale = java.util.Locale.getDefault()
+        val hl = locale.language.takeIf { it.length == 2 } ?: "en"
+        val gl = locale.country.takeIf { it.length == 2 } ?: "US"
+
+        // 1. Primary (~200ms): YouTube Music Smart Radio Mix (RDAMVM<videoId>) -> clean official music recommendations
+        val attempts = listOf(
+            Triple(
+                YT_MUSIC_NEXT_URL,
+                """{"videoId":"$videoId","playlistId":"RDAMVM$videoId","context":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.20250101.01.00","hl":"$hl","gl":"$gl"}}}""",
+                USER_AGENT,
+            ),
+            Triple(
+                YT_NEXT_URL,
+                """{"videoId":"$videoId","playlistId":"RD$videoId","context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","deviceMake":"Oculus","deviceModel":"Quest 3","osName":"Android","osVersion":"12L","androidSdkVersion":32,"hl":"$hl","gl":"$gl"}}}""",
+                INNERTUBE_VR_UA,
+            ),
+        )
+        for ((endpoint, body, ua) in attempts) {
+            try {
+                val req = OkRequest.Builder()
+                    .url(endpoint)
+                    .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                    .header("User-Agent", ua)
+                    .header("Content-Type", "application/json")
+                    .build()
+                sharedHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val raw = resp.body?.string() ?: return@use
+                    val items = parseNextRadioJson(raw, seedVideoId = videoId, seedTitle = seedTitle, maxItems = 20)
+                    if (items.isNotEmpty()) return items
                 }
-                ?: emptyList()
-            if (related.isNotEmpty()) {
-                streamCache[pageUrl]?.let { cur ->
-                    streamCache[pageUrl] = cur.copy(related = related)
-                }
+            } catch (_: Exception) {
+                // Fall through to next radio provider
             }
-            related
-        } catch (_: Exception) {
+        }
+        return emptyList()
+    }
+
+    /**
+     * Fetches YouTube Music-style similar song recommendations (`RDAMVM<videoId>` Smart Radio Mix,
+     * falling back to YouTube `RD<videoId>` Mix and NewPipe related items) while filtering out
+     * duplicate uploads/versions of the currently playing song.
+     */
+    suspend fun fetchRelatedLazy(pageUrl: String, seedTitle: String = ""): List<SurSearchResult> = withContext(Dispatchers.IO) {
+        val canonicalUrl = canonicalizeVideoUrl(pageUrl)
+        val cachedTitle = seedTitle.ifBlank { streamCache[pageUrl]?.title ?: streamCache[canonicalUrl]?.title.orEmpty() }
+        val videoId = extractVideoId(canonicalUrl)
+
+        val radioList = if (!videoId.isNullOrBlank()) {
+            fetchYouTubeMusicRadio(videoId, cachedTitle)
+        } else {
             emptyList()
         }
+
+        val finalRelated = if (radioList.isNotEmpty()) {
+            radioList
+        } else {
+            try {
+                ensureInit()
+                val extractor = ServiceList.YouTube.getStreamExtractor(canonicalUrl)
+                extractor.fetchPage()
+                val seenTitles = ArrayList<String>().apply { if (cachedTitle.isNotBlank()) add(cachedTitle) }
+                val out = ArrayList<SurSearchResult>(15)
+                val items = extractor.relatedItems?.items?.filterIsInstance<StreamInfoItem>().orEmpty()
+                for (item in items) {
+                    if (out.size >= 15) break
+                    val url = item.url ?: continue
+                    if (item.duration !in 45..900 || canonicalizeVideoUrl(url) == canonicalUrl) continue
+                    val title = item.name.ifBlank { "Untitled" }
+                    if (seenTitles.any { isSameSongTitle(it, title) }) continue
+                    seenTitles.add(title)
+                    out.add(
+                        SurSearchResult(
+                            title = title,
+                            artist = item.uploaderName?.ifBlank { "YouTube" } ?: "YouTube",
+                            durationSecs = item.duration,
+                            pageUrl = canonicalizeVideoUrl(url),
+                            thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url,
+                        ),
+                    )
+                }
+                out
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        if (finalRelated.isNotEmpty()) {
+            streamCache[pageUrl]?.let { cur -> streamCache[pageUrl] = cur.copy(related = finalRelated) }
+            if (canonicalUrl != pageUrl) {
+                streamCache[canonicalUrl]?.let { cur -> streamCache[canonicalUrl] = cur.copy(related = finalRelated) }
+            }
+        }
+        finalRelated
     }
 
     /**
